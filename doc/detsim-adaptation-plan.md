@@ -12,7 +12,7 @@
 **保留（不改其事务/协议逻辑）**
 
 - `src/conn.c`、`src/gateway.c`、`src/client/`：TCP 帧、握手、请求分发、prepared statement、行流。
-- `src/leader.c`、`src/query.c`、`src/fsm.c`、`src/vfs.c`：leader 写事务队列、读屏障、SQLite 事务帧提取/复制/应用。
+- `src/leader.c`、`src/query.c`、`src/fsm.c`、`src/vfs.c`：leader 写事务队列、读屏障、SQLite 事务帧提取/复制/应用。`vfs.c` 的 WAL-index 共享页底层需替换为可快照的单线程存储后端，见下文“实施中确认的例外”。
 - 真实 SQLite（静态编入、保留 DWARF）；它是被测状态机，不能用简化 KV 替代。
 - dqlite 自带的 Raft 核心：第一版保持其回调/提交语义，只替换设备与运行时适配层。
 
@@ -28,9 +28,13 @@
 | `handover`/`stop` 等 `uv_async_t` | 第一版不启用 handover/stop 等控制路径；由实验 runner 控制退出 | 减少无用句柄和生命周期分支 |
 | 自动恢复、权重/站立者/transfer、日志压缩、控制面请求（add/remove/assign 等） | 第一版裁剪或返回固定错误 | 减少非目标路径；只保留固定成员的提交/应用与客户端请求 |
 
+**实施中确认的例外（2026-12-17）**
+
+`src/vfs.c` 不能按原计划“完全不动”：它用 `memfd_create` + `mmap(MAP_PRIVATE/MAP_SHARED)` + `mremap(MREMAP_MAYMOVE|MREMAP_FIXED)` 保存/发布/回滚 SQLite 的 WAL-index。DetSim 的快照只捕获 private VMA，暂不支持 MAP_SHARED 文件映射；仅增加 memfd/mremap syscall 不足以运行这段 VFS 代码（详见 `doc/detsim-syscall-checklist.md`）。因此后续必须增加一个 VFS 存储适配：把 WAL-index 的共享页映射改成单线程 heap/私有缓冲，用普通内存拷贝/交换实现原有的 shadow→publish/rollback 语义，同时保持 SQLite 事务、WAL framing、可见性逻辑不变。这是可接受的内存后端适配，不是改事务状态机；但应在 WP2 单列并先做，否则节点一旦打开 SQLite 数据库就会被 MAP_SHARED 拒绝。
+
 **硬约束**
 
-- 不改 `gateway.c`、`leader.c`、`fsm.c`、`vfs.c` 的事务状态转移来“迎合”DetSim；若必须改它们才能运行，应先停下来重新评估。
+- 不改 `gateway.c`、`leader.c`、`fsm.c`、`vfs.c` 的业务状态转移来“迎合”DetSim；VFS 仅允许上述共享页后端替换，不改变 WAL/事务语义。
 - 所有适配逻辑放在新目录（建议 `src/detsim/`）和少量编译期 backend 接缝中。正常 `libdqlite` 构建和公共 API 行为不变。
 - 关键外部事件必须保持为真正的外部事件：客户端 TCP 请求、提交完成、其他节点响应。不能在 `leader.c` 内把异步回调全部改成同步重入。
 
