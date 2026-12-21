@@ -71,7 +71,7 @@
 - 完整 `tests/run_all.sh` 回归通过（包括 `tests/eventfd`、`tests/uname`；3 dedicated suites + 40 generic cases，0 failures）。
 - libuv 1.48.0 静态最小探针：`uv_loop_init`+timer 输出 `ok` 并以 0 退出；带 `uv_async_t` 的 timer→`uv_async_send`→eventfd 回调探针输出 `UVASYNC_OK`。两者在 NP=1 DetSim 下运行，并关闭 libuv io_uring（`UV_USE_IO_URING=0`）。
 - **dqlite 首版适配已实际在 DetSim 中运行**：`sut/dqlite/test/detsim/run.sh` 使用 NP=2 DetSim 和两个 tracee（单线程 mock 节点 + 真实 wire protocol 客户端），`startup_syscalls: [10, 10]`（mprotect，进入 main 后创建 fd 前）。客户端完成握手、`OPEN`、`CREATE TABLE`、两条 `INSERT`、`SELECT`，输出 `row 1 hello`、`row 2 world`、`DQLITE_DETSIM_OK` 并以 status 0 退出；无 `DetSim state/execution error`。详见 `doc/detsim-raft-mock.md`。
-- 该运行路径不依赖 `MAP_SHARED` VFS（改用堆 shadow）、Linux AIO、io_uring 或 raft 线程；`UV_USE_IO_URING=0` 在 node/client 入口固定。尚未验证快照恢复后继续事务、多客户端、多节点 Raft；dynamic 的 2M event 结果仍只是 host 测试采样，不是 DetSim 模拟执行结果。
+- 该运行路径不依赖 `MAP_SHARED` VFS（改用堆 shadow）、Linux AIO、io_uring 或 raft 线程；`UV_USE_IO_URING=0` 在 node/client 入口固定。`test/detsim/run_cases.sh` 进一步通过：prepared statement（`PREPARED_OK`）、行流分片（3 batches/300 rows，`STREAM_OK`）、NP=3 两客户端并发写入且彼此看到 `count=6 sum=21`（`MULTI_A_OK`/`MULTI_B_OK`）、以及 NP=2 `load --adopt` 快照恢复后继续提交/查询（`SNAP_PHASE2_OK`）。尚未验证多节点 Raft、munit 集成测试整体在 DetSim 中运行、断连/故障恢复和慢读背压；dynamic 的 2M event 结果仍只是 host 测试采样，不是 DetSim 模拟执行结果。
 
 ## 4. 下一步建议
 

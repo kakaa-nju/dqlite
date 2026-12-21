@@ -64,18 +64,26 @@ make -f Makefile.detsim \
 
 ## 5. 在 DetSim 中运行
 
-使用 NP=2 的 DetSim tracer（`make NP=2`）。`test/detsim/run.sh` 自动生成临时配置/批处理并运行：
+单客户端探针使用 NP=2 的 DetSim tracer（`make NP=2`）。`test/detsim/run.sh` 自动生成临时配置/批处理并运行：
 
 ```sh
 test/detsim/run.sh
 ```
 
+四类行为验证使用 `test/detsim/run_cases.sh`。它会构建 NP=2 和 NP=3 的 tracer（`DETSIM_BUILD=1`），依次运行 prepared、stream、multi、snapshot：
+
+```sh
+DETSIM_BUILD=1 test/detsim/run_cases.sh
+# 或显式提供 TRACER_NP2/TRACER_NP3 二进制
+```
+
 关键配置：
 
-- `Tracee[0]` 是节点 `dqlite-detsim-node 1 127.0.0.1:9101 /tmp/...`，`Tracee[1]` 是客户端 `dqlite-detsim-client 127.0.0.1:9101`。
-- `Addr` 为 `["127.0.0.1", "127.0.0.2"]`，节点监听 `127.0.0.1:9101`。
-- `RuntimeProfile.startup_syscalls = [10, 10]`：对这两个完全静态二进制，`mprotect` 是进入 main 后、创建任何 fd 之前的共同边界。边界不能放在 `socket`/`listen` 等之后，因为 DetSim 启动 prelude 原生执行的 fd 不会被虚拟 FdManager/SockState 接管；放在 `epoll_pwait` 还可能因阻塞 syscall 的启动捕获而不返回。
-- 批处理交替执行 `sw 0`（节点）和 `sw 1`（客户端）的 `si`，让节点先监听，再通过 connect/write 唤醒对端 pending epoll/read。
+- `Tracee[0]` 是节点 `dqlite-detsim-node 1 127.0.0.1:9101 /tmp/...`，其余 tracee 是客户端 `dqlite-detsim-client 127.0.0.1:9101 <mode> [role]`。
+- `Addr` 为 `["127.0.0.1", "127.0.0.2", ...]`，节点监听 `127.0.0.1:9101`；多客户端模式使用三个 tracee。
+- `RuntimeProfile.startup_syscalls = [10, 10]`（NP=3 时为 `[10,10,10]`）：对这些完全静态二进制，`mprotect` 是进入 main 后、创建任何 fd 之前的共同边界。边界不能放在 `socket`/`listen` 等之后，因为 DetSim 启动 prelude 原生执行的 fd 不会被虚拟 FdManager/SockState 接管；放在 `epoll_pwait` 还可能因阻塞 syscall 的启动捕获而不返回。
+- 批处理按轮次交替执行 `sw 0`（节点）、`sw 1`/`sw 2`（客户端）的 `si`，让节点先监听，再通过 connect/write 唤醒对端 pending epoll/read。
+- `dqlite-detsim-node` 在启动时调用 `dqlite_node_set_busy_timeout(node, 10000)`：dqlite 的 `config__init` 默认把 `busy_timeout` 留为 0；并发写会先排在 `db->active_leader` 后等待，若立即触发 busy timer 就会返回 `RAFT_BUSY`（SQLite `database is locked`）。10 秒 busy window 与 dqlite 自带并发测试的做法一致；在 DetSim 中该 timer 只有显式 `si timeout` 推进虚拟时间才会过期。
 
 ## 6. 已完成的验证（2026-12-21）
 
@@ -87,12 +95,28 @@ test/detsim/run.sh
    DQLITE_DETSIM_OK
    ```
 
-2. **DetSim NP=2 运行**：`test/detsim/run.sh` 通过。日志中可见：
+2. **DetSim NP=2 基础运行**：`test/detsim/run.sh` 通过。日志中可见：
    - 节点完成 `socket/bind/listen/epoll_ctl/epoll_pwait`，客户端完成 `socket/connect/read/write`；
    - 客户端发出 `OPEN`、`EXEC_SQL`、`QUERY_SQL`，节点经 `gateway`/`leader`/`fsm`/`vfs` 处理并返回结果；
    - 客户端最终输出 `row 1 hello`、`row 2 world`、`DQLITE_DETSIM_OK` 并以 status 0 退出；
    - 无 `DetSim state/execution error`。
 
-3. 此前的 DetSim 通用回归仍为 3 dedicated suites + 40 generic cases、0 failures；本轮未修改 DetSim 源码，只增加了 dqlite 适配。
+3. **四类行为验证**：`DETSIM_BUILD=1 test/detsim/run_cases.sh` 通过，输出：
 
-**尚未验证：** DetSim 快照后的恢复继续运行（本轮只在 `write`/`connect`/`openat` 边界保存状态，没有做显式 restore+继续事务）；多客户端并发；prepared statement/行流分片/大结果集；多节点 Raft；dqlite 自带的 munit 集成测试在 DetSim 中整体运行。下一阶段应优先做 snapshot/restore 后的读一致性和单节点事务回滚/重启检查。
+   ```
+   PASS prepared
+   PASS stream (batches=3 rows=300)
+   PASS multi (A and B each see count=6 sum=21)
+   PASS snapshot (restore + insert/read: SNAP_PHASE2_OK)
+   ALL DQLITE DETSIM CASES PASSED
+   ```
+
+   各场景内容：
+   - **prepared**：`clientSendPrepare` 准备 `INSERT ... VALUES (?, ?)`，以参数 `(1, "alpha")`、`(2, "beta")` 两次 `clientSendExec`，再准备 `SELECT name FROM prep WHERE id = ?` 以参数查询，校验返回 `beta`，最终 finalize；输出 `PREPARED_OK`。
+   - **stream**：一条递归 CTE 查询返回 300 行，客户端按 `clientRecvRows` 循环读取，直到服务端 `DQLITE_RESPONSE_ROWS_DONE`；实际收到 **3 个 batch**（`DQLITE_RESPONSE_ROWS_PART` 分片），逐行校验 `x` 和 `row-%04d`，输出 `STREAM_BATCHES=3 STREAM_ROWS=300`、`STREAM_OK`。
+   - **multi**：NP=3，节点 + 客户端 A/B；A 建表后插入 id 1,3,5，B 等待 schema 可见后插入 id 2,4,6，两连接并发交错执行。两个客户端最终都查询到 `COUNT(*)=6`、`SUM(id)=21`，分别输出 `MULTI_A_OK count=6 sum=21`、`MULTI_B_OK count=6 sum=21`。
+   - **snapshot**：NP=2。第一阶段客户端建表、提交两行、打印 `SNAP_PHASE1_OK`，随后在 `clock_nanosleep(1s)` 阻塞；DetSim 捕获该 pending syscall 的全局状态 hash（通过 batch 末尾 `info current` 读取）。第二阶段在新的 tracer 进程中 `load --adopt <hash>`，`si timeout` 推进虚拟时间唤醒客户端；客户端继续提交第 3 行并查询 1,2,3 三行，打印 `SNAP_PHASE2_OK` 并以 status 0 退出。第二阶段没有重放 `SNAP_PHASE1_OK`，证明是恢复后继续执行而非重新启动。
+
+4. 此前 DetSim 通用回归仍为 3 dedicated suites + 40 generic cases、0 failures；本轮未修改 DetSim 源码，只扩展了 dqlite 适配和测试。
+
+**尚未验证：** 多节点 Raft；dqlite 自带的 munit 集成测试在 DetSim 中整体运行；并发 DDL/故障/断连重试；更长的行流背压（当前只验证行流分片，未做客户端慢读/发送缓冲背压）；快照恢复后的多客户端同时继续。下一阶段可补这些性质，以及回滚/错误恢复场景。

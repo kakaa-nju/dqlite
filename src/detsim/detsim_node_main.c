@@ -46,6 +46,16 @@ int main(int argc, char **argv)
         dqlite_node_destroy(node);
         return 1;
     }
+    /* dqlite's config leaves busy_timeout at zero unless the application sets
+     * it. Multi-client writes legitimately wait behind db->active_leader, so
+     * configure a finite busy window as dqlite's own concurrency tests do.
+     * Under DetSim this timer only expires when virtual time is advanced. */
+    rv = dqlite_node_set_busy_timeout(node, 10000);
+    if (rv != DQLITE_OK) {
+        fprintf(stderr, "dqlite_node_set_busy_timeout failed: %d\n", rv);
+        dqlite_node_destroy(node);
+        return 1;
+    }
     fprintf(stderr, "dqlite-detsim-node listening on %s (id=%llu)\n",
             dqlite_node_get_bind_address(node), id);
     fflush(stderr);

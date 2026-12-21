@@ -7,7 +7,7 @@
 - 目标：让真实的 dqlite 事务/网关/SQLite 代码运行在 DetSim 的 Linux 用户态、多进程、系统调用级确定性执行环境中。
 - 非目标：证明 Raft 正确性、保留自动角色管理、持久化磁盘格式、多线程数据竞争覆盖、经典 2PC。
 
-**首版已落地（2026-12-21）：** 单线程 `dqlite__run()` runner、`dqlite-detsim-node/client` 静态可执行文件、`src/detsim/detsim_raft_mock.c`（始终单节点 leader、FIFO 延迟 apply/barrier/async_work、libuv timer）和 `DQLITE_DETSIM` 下的 VFS WAL-index 堆内存 shadow/publish/rollback。真实 dqlite wire protocol 已在 NP=2 DetSim 中完成建表、插入和查询，客户端输出 `row 1 hello` / `row 2 world` / `DQLITE_DETSIM_OK`。尚未做快照恢复后继续事务、多客户端、多节点 Raft。
+**首版已落地（2026-12-21）：** 单线程 `dqlite__run()` runner、`dqlite-detsim-node/client` 静态可执行文件、`src/detsim/detsim_raft_mock.c`（始终单节点 leader、FIFO 延迟 apply/barrier/async_work、libuv timer）和 `DQLITE_DETSIM` 下的 VFS WAL-index 堆内存 shadow/publish/rollback。真实 dqlite wire protocol 已在 NP=2 DetSim 中完成建表、插入和查询，客户端输出 `row 1 hello` / `row 2 world` / `DQLITE_DETSIM_OK`。随后 `test/detsim/run_cases.sh` 已通过四类验证：prepared statement（`PREPARED_OK`）、行流分片（3 batches/300 rows，`STREAM_OK`）、两客户端并发写入并互相可见（`MULTI_A_OK`/`MULTI_B_OK count=6 sum=21`）、以及 `load --adopt` 快照恢复后继续提交和查询（`SNAP_PHASE2_OK`）。尚未做多节点 Raft、munit 集成测试整体在 DetSim 中运行、断连/故障恢复和慢读背压。
 
 ## 1. 保留什么，替换什么
 
