@@ -39,8 +39,9 @@
 | `memfd_create` | 创建不可命名的匿名虚拟 regular file；支持读写、`ftruncate`、`fstat`，关闭最后一个引用时清理隐藏 inode | **基础实现**；不支持 seals/共享映射，见 §3 |
 | `mremap` | 仅放行私有匿名映射的搬迁/扩缩（含 `MREMAP_FIXED` 目标检查），由 guest kernel 完成映射变化 | 已实现，fixture 覆盖 MAYMOVE 扩页 |
 | `eventfd` / `eventfd2` | 每 fd 64 位计数器；`EFD_NONBLOCK`、`EFD_CLOEXEC`、`EFD_SEMAPHORE`；溢出/空读 `EAGAIN`；poll/select/epoll 可读可写就绪；阻塞读写进入 pending I/O；关闭与快照序列化 | 已实现，fixture 覆盖基础读写、semaphore、溢出、poll/select/epoll 与关闭 |
+| `uname` | 返回固定虚拟 Linux x86-64 身份：`Linux` / `detsim` / `6.8.0-detsim` / `#1 SMP PREEMPT_DYNAMIC` / `x86_64` / `(none)`；错误指针返回 `EFAULT` | 已实现，fixture 与 libuv 最小探针覆盖 |
 
-本次 fixture：[`tests/fs_ext/fs_ext.c`](../../../DetSim-agent/DetSim/tests/fs_ext/fs_ext.c) 和 [`tests/eventfd/eventfd.c`](../../../DetSim-agent/DetSim/tests/eventfd/eventfd.c)，在 NP=1 的 DetSim 下分别输出 `FSEXT_OK`、`EVENTFD_OK`。`fs_ext` 覆盖 `mkdir`、`statx`、`openat`、`fallocate`、`pwrite64`、`pread64`、`pwritev`、`fadvise64`、`flock`、`memfd_create`、`ftruncate`、`mremap`、`munmap`、`rmdir`、`unlink`；`eventfd` 覆盖 eventfd2/legacy eventfd、读写/异常、semaphore、溢出、poll/select/epoll、fcntl 标志、关闭和错误路径。
+本次 fixture：[`tests/fs_ext/fs_ext.c`](../../../DetSim-agent/DetSim/tests/fs_ext/fs_ext.c)、[`tests/eventfd/eventfd.c`](../../../DetSim-agent/DetSim/tests/eventfd/eventfd.c) 和 [`tests/uname/uname.c`](../../../DetSim-agent/DetSim/tests/uname/uname.c)，在 NP=1 的 DetSim 下分别输出 `FSEXT_OK`、`EVENTFD_OK`、`UNAME_OK`。`fs_ext` 覆盖 `mkdir`、`statx`、`openat`、`fallocate`、`pwrite64`、`pread64`、`pwritev`、`fadvise64`、`flock`、`memfd_create`、`ftruncate`、`mremap`、`munmap`、`rmdir`、`unlink`；`eventfd` 覆盖 eventfd2/legacy eventfd、读写/异常、semaphore、溢出、poll/select/epoll、fcntl 标志、关闭和错误路径。
 
 ### C. 不通过“补 syscall”解决，而由 dqlite 适配层裁剪/替换
 
@@ -65,9 +66,10 @@
 ## 3. 验证记录
 
 - DetSim 编译：`make NP=1 -j4` 成功。
-- 新增 fixture：`tests/fs_ext/fs_ext.c`、`tests/eventfd/eventfd.c` 及各自 JSON/Makefile。
-- 运行：NP=1 tracer 下 `fs_ext` 输出 `FSEXT_OK`；`eventfd` 输出 `EVENTFD_OK`，无 `DetSim state/execution error`/assertion。
-- 完整 `tests/run_all.sh` 回归通过（包括 `tests/eventfd`；3 dedicated suites + 39 generic cases，0 failures）。
+- 新增 fixture：`tests/fs_ext/fs_ext.c`、`tests/eventfd/eventfd.c`、`tests/uname/uname.c` 及各自 JSON/Makefile。
+- 运行：NP=1 tracer 下 `fs_ext` 输出 `FSEXT_OK`；`eventfd` 输出 `EVENTFD_OK`；`uname` 输出 `UNAME_OK`，无 `DetSim state/execution error`/assertion。
+- 完整 `tests/run_all.sh` 回归通过（包括 `tests/eventfd`、`tests/uname`；3 dedicated suites + 40 generic cases，0 failures）。
+- libuv 1.48.0 静态最小探针：`uv_loop_init`+timer 输出 `ok` 并以 0 退出；带 `uv_async_t` 的 timer→`uv_async_send`→eventfd 回调探针输出 `UVASYNC_OK`。两者在 NP=1 DetSim 下运行，并关闭 libuv io_uring（`UV_USE_IO_URING=0`）。
 - 尚未在 DetSim 中运行真实 dqlite：`MAP_SHARED` VFS 适配、单线程 libuv runner 及其余 dqlite 适配尚未完成；dynamic 的 2M event 结果也只是 host 测试采样，不是 DetSim 模拟执行结果。
 
 ## 4. 下一步建议
