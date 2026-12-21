@@ -60,5 +60,5 @@ DetSim 配置使用 NP=2、两个完全静态的可执行文件、`startup_sysca
 ## 结论与边界
 
 - 两个历史 bug 都在 DetSim 单节点真实 SQLite/VFS/网关路径上可稳定区分：fixed 输出成功标记并 exit 0，bug 输出明确失败信息并 exit 1。
-- 这两次复现是**手工选择的回归工作负载**（客户端按历史 fix 的语义发起操作），不是 DetSim-agent 自动生成的 oracle 自动发现的；DetSim-agent 的通用无约束 oracle 是否覆盖它们取决于其选出的属性。
+- 这两次复现是**手工选择的回归工作负载**（客户端按历史 fix 的语义发起操作），不是 DetSim-agent 自动生成的 oracle 自动发现的。实际用 DetSim-agent（OpenCode）生成的 10 个状态不变量 oracle 对两个 bug 变体各做 15 秒 BFS，均未触发 violation；记录见 [`detsim-agent-e2e.md`](detsim-agent-e2e.md)。
 - 复现使用 dqlite 自身的 `DQLITE_DETSIM` VFS 适配；没有为这两个 bug 增加任何新的 DetSim 系统调用。
