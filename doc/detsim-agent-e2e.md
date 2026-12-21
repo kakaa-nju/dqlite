@@ -99,9 +99,26 @@ python3 src/cli.py <root>/sut/dqlite \
 | 变体 | 实际 wall | 搜索结果 | 结论 |
 |---|---:|---|---|
 | `bug-null`（撤销 `ebf81b0`） | 97.3s | 14819 searched / 8499 unique，`exhausted=true`，0 violations | 状态空间在预算内耗尽，该 oracle 根本没有检查 NULL wire 类型，无法自动复现 |
-| `bug-returning`（撤销 `486a415`） | 60.6s | 0 violations，`status=partial`，validation `failed` | 搜索到某条分支时 DetSim 报 `Unmodeled syscall: syscall 234`（`tgkill`，即节点/客户端走 abort 信号路径），未到 180 秒就被 DetSim 截断；不是 oracle violation |
+| `bug-returning`（撤销 `486a415`） | 60.6s | 0 violations，`status=partial`，validation `failed` | 搜索到某条分支时节点触发 dqlite 断言并 `abort()`，DetSim 报 `Unmodeled syscall: syscall 234`（`tgkill`），未到 180 秒就被截断；不是 oracle violation |
 
-即：**加大 timeout 后自动 oracle 仍未复现两个历史 bug**；NULL bug 的 oracle 模型已被穷尽，RETURNING bug 的搜索被 DetSim 的 `tgkill` 未建模所阻塞。手工定向工作负载脚本仍保持稳定差分结果（fixed 通过、bug 版本失败）。
+即：**加大 timeout 后自动 oracle 仍未复现两个历史 bug**；NULL bug 的 oracle 模型已被穷尽，RETURNING bug 的搜索被节点的断言/`tgkill` 路径阻塞。手工定向工作负载脚本仍保持稳定差分结果（fixed 通过、bug 版本失败）。
+
+### `tgkill` 的根因定位
+
+在 `bug-returning` 的 180 秒搜索中，节点（tracee 0）的 stderr 实际输出：
+
+```text
+dqlite-detsim-node: src/vfs.c:1337: vfsMainFileClose: Assertion `(f->database->shm.lock[0] == 0)' failed.
+```
+
+随后 glibc `abort()` 调用 x86_64 syscall 234（`tgkill`，向当前线程发送 `SIGABRT`）；DetSim 的 dispatcher 未建模 `tgkill`，因此报 `Unmodeled syscall: syscall 234` 并结束搜索。定位证据：
+
+- `choose_read` 的 choice 1 对任意 `fd > 2` 返回 `-EIO`；debug 日志显示它分别命中 node 的 accepted client socket（fd 11）和 client socket（fd 3）。
+- 把 `read` 的 choice 数从 2 降为 1（禁用 `-EIO` 分支）后，同一个 `bug-returning` 配置的 BFS 在 120 秒预算内耗尽：5973 searched / 3321 unique，无 violation、无 `tgkill`。
+- fixed build 在相同 3-choice `gettimeofday/getrandom`、`read` 2 分支的 BFS 中 37.5 秒耗尽，无 `tgkill`。
+- 使用临时 debug tracer 把 guest fd 2 写入回显到 host stderr，才捕获到上面的断言文本；debug tracer 是 /tmp 中的一次性副本，DetSim 源码已恢复并重新构建。
+
+根因属于 `486a415` 撤销后的同一条 bug 路径：`INSERT ... RETURNING` 在 `exec_work()` 中先 `sqlite3_step()` 返回 `SQLITE_ROW`，此时写事务/ WAL write lock 已经持起；随后 `leader_exec_result(..., RAFT_ERROR)` 使 `EXEC_RUNNING` 直接进入 `EXEC_DONE`，没有调用 `VfsAbort()`。连接若在此时被关闭（BFS 的 `read` EIO 分支触发协议连接/客户端退出），最后一个 SQLite 连接关闭时 `vfsMainFileClose()` 仍看到 `shm.lock[0] != 0`，触发断言。fixed 版本在 step 前就拒绝请求，因此不会进入这个带锁状态。该 abort 是已知 RETURNING bug 的次级致命后果，不是另一个独立新 bug。
 
 ## 5. 3 小时 bug hunt
 
