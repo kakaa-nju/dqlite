@@ -2,6 +2,7 @@
 """3-hour DetSim-agent bug hunt on the adapted single-node dqlite build."""
 import json
 import os
+import random
 import sys
 import time
 import traceback
@@ -40,7 +41,7 @@ def log(msg):
         f.write(line + "\n")
 
 
-def make_config(mode, port):
+def make_config(mode, port, extra_args=None):
     addr = f"127.0.0.1:{port}"
     tracees = [[str(NODE), "1", addr, "/tmp/dqlite-hunt-node-data"]]
     if mode == "multi":
@@ -50,7 +51,7 @@ def make_config(mode, port):
         ]
         n = 3
     else:
-        tracees += [[str(CLIENT), addr, mode]]
+        tracees += [[str(CLIENT), addr, mode] + list(extra_args or [])]
         n = 2
     payload = {
         "Loglevel": 1,
@@ -68,14 +69,14 @@ def make_config(mode, port):
     return path, n
 
 
-def run_phase(name, mode, nodes, strategy, budget, depth=None):
+def run_phase(name, mode, nodes, strategy, budget, depth=None, extra_args=None):
     remaining = DEADLINE - time.time()
     if remaining < 45:
         return None
     budget = min(float(budget), remaining - 15)
     out = HUNT / f"{int(time.time())}-{name}"
     out.mkdir(parents=True, exist_ok=True)
-    config, _ = make_config(mode, 9200 + (int(time.time()) % 500))
+    config, _ = make_config(mode, 9200 + (int(time.time()) % 500), extra_args)
     validate_cli = None
     if strategy == "dfs":
         validate_cli = f"dfs {depth or 60}"
@@ -118,6 +119,7 @@ def run_phase(name, mode, nodes, strategy, budget, depth=None):
             "strategy": strategy,
             "depth": depth,
             "budget": budget,
+            "extra_args": extra_args,
             "elapsed": round(time.time() - started, 2),
             "status": report.status,
             "summary": report.summary,
@@ -146,6 +148,69 @@ def run_phase(name, mode, nodes, strategy, budget, depth=None):
         return {"name": name, "error": f"{type(exc).__name__}: {exc}"}
 
 
+def generate_workload(seed):
+    """Write a deterministic, fresh SQL workload for script-mode client."""
+    rng = random.Random(seed)
+    wdir = HUNT / "workloads"
+    wdir.mkdir(exist_ok=True)
+    path = wdir / f"seed-{seed}.sql"
+    lines = [
+        "E CREATE TABLE fuzz (id INTEGER PRIMARY KEY, v INTEGER UNIQUE, "
+        "t TEXT NOT NULL, b BLOB, r REAL, flag BOOLEAN, dt DATETIME)"
+    ]
+    used_ids = set()
+    used_v = set()
+    for _ in range(rng.randint(3, 6)):
+        row_id = rng.randint(1, 20)
+        while row_id in used_ids:
+            row_id = rng.randint(1, 100)
+        value = rng.randint(1, 100)
+        while value in used_v:
+            value = rng.randint(1, 100)
+        used_ids.add(row_id)
+        used_v.add(value)
+        text = rng.choice(["a", "b", "c", "hello", "x y"])
+        blob = rng.choice(["00", "0f", "ff"])
+        real = rng.choice(["0.0", "1.5", "-2.25"])
+        flag = rng.choice(["0", "1", "NULL"])
+        dt = rng.choice(["'2020-01-01'", "NULL", "'2022-12-31 12:34:56'"])
+        lines.append(
+            "E INSERT INTO fuzz (id,v,t,b,r,flag,dt) VALUES "
+            f"({row_id},{value},'{text}',x'{blob}',{real},{flag},{dt})"
+        )
+        if rng.random() < 0.3:
+            lines.append(
+                f"Q SELECT id,v,t,flag,dt FROM fuzz WHERE id={row_id}"
+            )
+    if used_ids:
+        row_id = rng.choice(sorted(used_ids))
+        value = rng.choice(sorted(used_v))
+        lines.append(
+            "X INSERT INTO fuzz (id,v,t,b,r,flag,dt) VALUES "
+            f"({row_id},{value},'dup',NULL,0,0,NULL)"
+        )
+        for _ in range(rng.randint(1, 3)):
+            row_id = rng.choice(sorted(used_ids))
+            lines.append(
+                f"E UPDATE fuzz SET t='u{rng.randint(0, 9)}' WHERE id={row_id}"
+            )
+        if rng.random() < 0.5:
+            row_id = rng.choice(sorted(used_ids))
+            lines.append(f"E DELETE FROM fuzz WHERE id={row_id}")
+    if rng.random() < 0.5:
+        row_id = 100 + rng.randint(0, 30)
+        value = 200 + rng.randint(0, 30)
+        lines += [
+            "E BEGIN",
+            "E INSERT INTO fuzz (id,v,t,b,r,flag,dt) VALUES "
+            f"({row_id},{value},'tx',NULL,0.5,1,NULL)",
+            "E COMMIT",
+        ]
+    lines.append("Q SELECT id,v,t,flag,dt FROM fuzz ORDER BY id")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
 def main():
     LOG.write_text("", encoding="utf-8")
     RESULTS.write_text("", encoding="utf-8")
@@ -170,30 +235,20 @@ def main():
         else:
             start_failures = 0
 
-    # NP=2 tracer only; the multi-client (nodes=3) workload needs an NP=3
-    # tracer and is intentionally excluded from this run.
-    workloads = [
-        ("simple", 2),
-        ("prepared", 2),
-        ("stream", 2),
-        ("returning", 2),
-        ("nulls", 2),
-    ]
-    # BFS is deterministic and has already exhausted each workload above;
-    # repeating it only re-counts the same states.  Spend the remaining budget
-    # on deeper random walks and DFS cuts instead, with explicit depth.
-    strategy_plan = [("rand", 100), ("dfs", 60), ("rand", 200), ("dfs", 120)]
+    # BFS has already exhausted the five fixed scripts.  rand/dfs on the same
+    # finite graph only revisit shallow states (see docs/detsim-oracle-
+    # observability.md), so spend the remaining budget on fresh SQL workloads:
+    # each seed gets one BFS pass and contributes a different state graph.
     i = 0
     while time.time() < DEADLINE - 45:
-        mode, nodes = workloads[i % len(workloads)]
-        strategy, depth = strategy_plan[(i // len(workloads)) % len(strategy_plan)]
+        workload = generate_workload(i)
         record = run_phase(
-            f"loop-{i}-{mode}-c3-{strategy}-d{depth}",
-            mode,
-            nodes,
-            strategy,
-            300,
-            depth=depth,
+            f"loop-{i}-script-bfs",
+            "script",
+            2,
+            "bfs",
+            180,
+            extra_args=[str(workload)],
         )
         if record and record.get("status") == "failed" and "could not start" in record.get("summary", ""):
             start_failures += 1

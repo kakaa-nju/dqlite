@@ -38,11 +38,13 @@ DetSim-agent 侧同时把 `Unmodeled syscall: syscall 234`（`tgkill`/SIGABRT）
 
 [`hunt_3h.py`](../test/detsim/hunt_3h.py) 现在：
 
-- BFS 每个 workload 只运行一次；已耗尽的状态空间不再重复跑；
-- 循环阶段只使用 `rand`/`dfs`，并显式设置更深的深度：
-  - `rand 100`、`dfs 60`、`rand 200`、`dfs 120` 轮换；
+- BFS 每个固定 workload 只运行一次；已耗尽的状态空间不再重复跑；
+- 旧版的 `rand`/`dfs` 即使加深也只会回到浅层状态（实测 `rand 100/200` 每阶段约 150–180 unique，`dfs 120` 约 2507 unique，远低于一次 BFS 的 8k–13k），因此循环阶段改为 **生成新的随机 SQL workload**：
+  - `detsim_client_main.c` 新增 `script <file>` 模式，支持 `E`（成功 exec）、`X`（预期失败 exec）、`Q`（query drain）；
+  - `hunt_3h.py::generate_workload(seed)` 生成确定性的 CREATE/INSERT/UPDATE/DELETE/预期约束失败/BEGIN-COMMIT/查询序列；
+  - 每个 seed 做一次 BFS 后切换下一个 seed，持续生成新的状态图直到 deadline；
 - 连续 5 次 DetSim 启动失败自动中止，避免 NP 不匹配空转；
 - 支持 `DQLITE_HUNT_SECONDS` 覆盖时长（默认 3 小时），便于短 smoke；
 - 支持 `DQLITE_ORACLE_CHECK` / `DQLITE_ORACLE_CHOOSE` 指向 oracle 插件。
 
-此前的实测数据表明旧调度中 87% 时间花在 depth-10 的 `rand` 上，每个阶段只有 59 unique；新调度避免重复 BFS 并提高随机/DFS 深度。
+此前第二轮数据：固定 5 个 workload 的 BFS 共约 2.8 分钟全部耗尽，随后 2.87 小时都花在 `rand/dfs` 上且没有新增有效覆盖；新调度把剩余预算转给不同的 SQL workload。

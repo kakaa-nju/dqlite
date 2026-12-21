@@ -451,6 +451,78 @@ static int returning_mode(struct client_proto *client)
     return 0;
 }
 
+/*
+ * Script mode: read a deterministic SQL workload from a file.
+ *
+ *   E <sql>   execute, require success
+ *   X <sql>   execute, require a failure response (connection remains usable)
+ *   Q <sql>   query and drain the row stream, require success
+ *
+ * Blank lines and '#' comments are ignored.  This gives the hunter a way to
+ * feed fresh SQL/txn/constraint workloads without rebuilding the client.
+ */
+static int script_mode(struct client_proto *client, const char *path)
+{
+    FILE *f = fopen(path, "r");
+    if (f == NULL) {
+        fprintf(stderr, "script open failed: %s: %s\n", path, strerror(errno));
+        return 1;
+    }
+    char line[4096];
+    unsigned steps = 0;
+    int rv = 0;
+    while (fgets(line, sizeof(line), f) != NULL) {
+        size_t len = strlen(line);
+        while (len > 0 &&
+               (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+            line[--len] = '\0';
+        }
+        if (len < 3 || line[0] == '#') continue;
+        const char kind = line[0];
+        const char *sql = line + 2;
+        if (line[1] != ' ' || sql[0] == '\0') continue;
+        if (kind == 'E' || kind == 'X') {
+            uint64_t affected = 0;
+            rv = send_sql(client, sql, &affected);
+            if (kind == 'E' && rv != 0) {
+                report_error("script exec", client, rv);
+                break;
+            }
+            if (kind == 'X') {
+                if (rv == 0) {
+                    fprintf(stderr, "script expected failure: %s\n", sql);
+                    rv = DQLITE_CLIENT_PROTO_ERROR;
+                    break;
+                }
+                rv = 0; /* expected error response; next request must work */
+            }
+        } else if (kind == 'Q') {
+            rv = clientSendQuerySQL(client, sql, NULL, 0, NULL);
+            if (rv == 0) {
+                bool done = false;
+                do {
+                    struct rows rows = {0};
+                    rv = clientRecvRows(client, &rows, &done, NULL);
+                    clientCloseRows(&rows);
+                } while (rv == 0 && !done);
+            }
+            if (rv != 0) {
+                report_error("script query", client, rv);
+                break;
+            }
+        } else {
+            fprintf(stderr, "script: bad line kind '%c'\n", kind);
+            rv = 2;
+            break;
+        }
+        steps++;
+    }
+    fclose(f);
+    if (rv != 0) return rv;
+    printf("SCRIPT_OK steps=%u\n", steps);
+    return 0;
+}
+
 static int snapshot_mode(struct client_proto *client)
 {
     uint64_t affected = 0;
@@ -521,7 +593,7 @@ static int snapshot_mode(struct client_proto *client)
 int main(int argc, char **argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s <address> [simple|prepared|stream|multi A|B|snapshot|nulls|returning]\n",
+        fprintf(stderr, "usage: %s <address> [simple|prepared|stream|multi A|B|snapshot|nulls|returning|script <file>]\n",
                 argv[0]);
         return 2;
     }
@@ -544,6 +616,13 @@ int main(int argc, char **argv)
             rv = nulls_mode(&client);
         } else if (strcmp(mode, "returning") == 0) {
             rv = returning_mode(&client);
+        } else if (strcmp(mode, "script") == 0) {
+            if (argc < 4) {
+                fprintf(stderr, "script mode requires a SQL file path\n");
+                rv = 2;
+            } else {
+                rv = script_mode(&client, argv[3]);
+            }
         } else if (strcmp(mode, "multi") == 0) {
             if (argc < 4 || (argv[3][0] != 'A' && argv[3][0] != 'B')) {
                 fprintf(stderr, "multi mode requires role A or B\n");
