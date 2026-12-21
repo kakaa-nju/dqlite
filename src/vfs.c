@@ -1318,6 +1318,10 @@ struct vfsMainFile {
 
 static uint32_t vfsDatabaseNumPages(struct vfsDatabase *database, bool use_wal);
 
+#ifdef DQLITE_DETSIM
+extern volatile long detsim_oracle_last_close_lock;
+#endif
+
 static int vfsMainFileClose(sqlite3_file *file)
 {
 	/* == Safety==
@@ -1334,6 +1338,12 @@ static int vfsMainFileClose(sqlite3_file *file)
 		return SQLITE_OK;
 	}
 
+#ifdef DQLITE_DETSIM
+	/* Witness for the oracle: the last connection is being closed while
+	 * the WAL write lock is still held.  PRE below aborts in that case. */
+	detsim_oracle_last_close_lock =
+	    f->database->shm.lock[VFS__WAL_WRITE_LOCK];
+#endif
 	PRE(f->database->shm.lock[VFS__WAL_WRITE_LOCK] == 0);
 	PRE(f->database->wal.n_tx == 0);
 

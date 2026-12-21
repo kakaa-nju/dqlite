@@ -7,6 +7,10 @@
 #include "command.h"
 #include "db.h"
 #include "leader.h"
+
+#ifdef DQLITE_DETSIM
+extern volatile long detsim_oracle_failed_exec_txn_write;
+#endif
 #include "lib/assert.h"
 #include "lib/queue.h"
 #include "lib/sm.h"
@@ -568,6 +572,13 @@ static void exec_tick(struct exec *req)
 			sm_move(&req->sm, EXEC_DONE);
 			continue;
 		case EXEC_DONE: 
+#ifdef DQLITE_DETSIM
+			/* A failed EXEC must not leave a write transaction open on the
+			 * connection (the historical RETURNING-write failure mode). */
+			detsim_oracle_failed_exec_txn_write =
+			    (req->status != RAFT_OK &&
+			     sqlite3_txn_state(leader->conn, NULL) == SQLITE_TXN_WRITE);
+#endif
 			sm_fini(&req->sm);
 			req->leader = NULL;
 			req->done_cb(req);

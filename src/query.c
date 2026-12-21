@@ -2,6 +2,10 @@
 #include "query.h"
 #include "tuple.h"
 
+#ifdef DQLITE_DETSIM
+extern volatile long detsim_oracle_null_type_error;
+#endif
+
 /* Return the type code of the i'th column value.
  *
  * TODO: find a better way to handle time types. */
@@ -50,7 +54,18 @@ static int encode_row(sqlite3_stmt *stmt, struct buffer *buffer, int n)
 	for (i = 0; i < n; i++) {
 		/* Figure the type */
 		struct value value;
+#ifdef DQLITE_DETSIM
+		int raw_type = sqlite3_column_type(stmt, i);
+#endif
 		value.type = value_type(stmt, i);
+#ifdef DQLITE_DETSIM
+		/* A SQL NULL must stay SQLITE_NULL on the wire, regardless of the
+		 * declared column type.  Record the violation for the oracle
+		 * plugin without altering the encoded response. */
+		if (raw_type == SQLITE_NULL && value.type != SQLITE_NULL) {
+			detsim_oracle_null_type_error = 1;
+		}
+#endif
 		switch (value.type) {
 			case SQLITE_INTEGER:
 				value.integer = sqlite3_column_int64(stmt, i);

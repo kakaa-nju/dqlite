@@ -16,13 +16,19 @@ from tools.base import ToolContext
 DETSIM_ROOT = Path(os.environ.get("DETSIM_ROOT", str(ROOT / "DetSim-agent/DetSim")))
 REPO = ROOT / "sut/dqlite"
 ART = ROOT / "DetSim-agent/output/dqlite-opencode-e2e/artifacts"
+ORACLE_CHECK = Path(
+    os.environ.get("DQLITE_ORACLE_CHECK", str(REPO / "test/detsim/oracle_check.c"))
+)
+ORACLE_CHOOSE = Path(
+    os.environ.get("DQLITE_ORACLE_CHOOSE", str(ART / "choose.c"))
+)
 HUNT = Path(os.environ.get("DQLITE_HUNT_ROOT", "/tmp/dqlite-3h-hunt"))
 LOG = HUNT.parent / (HUNT.name + ".log")
 RESULTS = HUNT.parent / (HUNT.name + "-results.jsonl")
 HUNT.mkdir(parents=True, exist_ok=True)
 CONFIGS = HUNT / "configs"
 CONFIGS.mkdir(exist_ok=True)
-DEADLINE = time.time() + 3 * 3600
+DEADLINE = time.time() + float(os.environ.get("DQLITE_HUNT_SECONDS", str(3 * 3600)))
 NODE = REPO / "build-detsim/dqlite-detsim-node"
 CLIENT = REPO / "build-detsim/dqlite-detsim-client"
 
@@ -62,7 +68,7 @@ def make_config(mode, port):
     return path, n
 
 
-def run_phase(name, mode, nodes, strategy, budget):
+def run_phase(name, mode, nodes, strategy, budget, depth=None):
     remaining = DEADLINE - time.time()
     if remaining < 45:
         return None
@@ -70,7 +76,12 @@ def run_phase(name, mode, nodes, strategy, budget):
     out = HUNT / f"{int(time.time())}-{name}"
     out.mkdir(parents=True, exist_ok=True)
     config, _ = make_config(mode, 9200 + (int(time.time()) % 500))
-    log(f"START {name} mode={mode} nodes={nodes} strategy={strategy} budget={budget:.0f}s config={config}")
+    validate_cli = None
+    if strategy == "dfs":
+        validate_cli = f"dfs {depth or 60}"
+    elif strategy == "rand":
+        validate_cli = f"rand {depth or 100}"
+    log(f"START {name} mode={mode} nodes={nodes} strategy={strategy} depth={depth} budget={budget:.0f}s config={config}")
     started = time.time()
     try:
         tool = DetSimTool(
@@ -81,15 +92,15 @@ def run_phase(name, mode, nodes, strategy, budget):
                 startup_timeout=180,
                 validate_budget=budget,
                 validate_strategy=strategy,
-                validate_cli="dfs 30" if strategy == "dfs" else None,
+                validate_cli=validate_cli,
                 snapshot_backend="pages",
             )
         )
         ctx = ToolContext(
             options={
                 "output_dir": str(out),
-                "check_c": str(ART / "check.c"),
-                "choose_c": str(ART / "choose.c"),
+                "check_c": str(ORACLE_CHECK),
+                "choose_c": str(ORACLE_CHOOSE),
                 "nodes": nodes,
                 "detsim_config": str(config),
                 "choice_counts": {
@@ -105,6 +116,7 @@ def run_phase(name, mode, nodes, strategy, budget):
             "mode": mode,
             "nodes": nodes,
             "strategy": strategy,
+            "depth": depth,
             "budget": budget,
             "elapsed": round(time.time() - started, 2),
             "status": report.status,
@@ -167,13 +179,21 @@ def main():
         ("returning", 2),
         ("nulls", 2),
     ]
-    strategies = ["rand", "dfs", "bfs"]
+    # BFS is deterministic and has already exhausted each workload above;
+    # repeating it only re-counts the same states.  Spend the remaining budget
+    # on deeper random walks and DFS cuts instead, with explicit depth.
+    strategy_plan = [("rand", 100), ("dfs", 60), ("rand", 200), ("dfs", 120)]
     i = 0
     while time.time() < DEADLINE - 45:
         mode, nodes = workloads[i % len(workloads)]
-        strategy = strategies[(i // len(workloads)) % len(strategies)]
+        strategy, depth = strategy_plan[(i // len(workloads)) % len(strategy_plan)]
         record = run_phase(
-            f"loop-{i}-{mode}-c3-{strategy}", mode, nodes, strategy, 300
+            f"loop-{i}-{mode}-c3-{strategy}-d{depth}",
+            mode,
+            nodes,
+            strategy,
+            300,
+            depth=depth,
         )
         if record and record.get("status") == "failed" and "could not start" in record.get("summary", ""):
             start_failures += 1

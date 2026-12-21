@@ -26,6 +26,17 @@
 #include <sys/socket.h>
 #include <uv.h>
 
+/*
+ * Read-only observation globals for the DetSim oracle plugin.  They are
+ * updated by the adapted node at points where a protocol/SQLite invariant can
+ * be checked from the next syscall boundary, without changing the behaviour
+ * of the target.  They start at zero for every run and are never reset on a
+ * checkpoint: a positive value is a sticky witness of the defect.
+ */
+volatile long detsim_oracle_null_type_error;
+volatile long detsim_oracle_failed_exec_txn_write;
+volatile long detsim_oracle_last_close_lock;
+
 /* The normal build provides this through assert.c when backtraces are
  * enabled. Keep assertions actionable in the standalone DetSim build too. */
 void dqlite_fail(const char *assertion,

@@ -1,0 +1,200 @@
+[
+  {
+    "id": "PROP-01",
+    "name": "raft_index_ordering",
+    "category": "P1",
+    "kind": "state",
+    "statement": "For every readable node state, last_applied <= commit_index <= last_stored <= mock.last_index.",
+    "check_function": "check_raft_index_ordering",
+    "provenance": {
+      "paper": "Raft log safety invariant applied<=committed<=stored; doc/detsim-raft-mock.md \u00a72 mock asynchronous apply contract",
+      "commits": [],
+      "issues": [],
+      "code_refs": [
+        "src/raft.h:813-949",
+        "src/detsim/detsim_raft_mock.c:129-140,442,465"
+      ]
+    }
+  },
+  {
+    "id": "PROP-02",
+    "name": "term_monotonic",
+    "category": "P2",
+    "kind": "transition",
+    "statement": "For every readable node observation after a previous observation, raft.current_term never decreases.",
+    "check_function": "check_term_monotonic",
+    "provenance": {
+      "paper": "Raft term monotonicity guarantee; doc/detsim-raft-mock.md \u00a72 mock term behavior",
+      "commits": [
+        "ab62a0d8a7aef089c518fc860ca663afd4c31ea3 fix(raft): increment term on single-voter self-election (#928)"
+      ],
+      "issues": [],
+      "code_refs": [
+        "src/detsim/detsim_raft_mock.c:279-303,363-365",
+        "src/raft.h:839"
+      ]
+    }
+  },
+  {
+    "id": "PROP-03",
+    "name": "commit_index_monotonic",
+    "category": "P2",
+    "kind": "transition",
+    "statement": "For every readable node observation after a previous observation, raft.commit_index never decreases.",
+    "check_function": "check_commit_index_monotonic",
+    "provenance": {
+      "paper": "Raft committed-index monotonicity; doc/detsim-raft-mock.md \u00a72 mock FIFO commit progression",
+      "commits": [],
+      "issues": [],
+      "code_refs": [
+        "src/raft.h:947",
+        "src/detsim/detsim_raft_mock.c:129-140,442,465"
+      ]
+    }
+  },
+  {
+    "id": "PROP-04",
+    "name": "last_applied_monotonic",
+    "category": "P2",
+    "kind": "transition",
+    "statement": "For every readable node observation after a previous observation, raft.last_applied never decreases.",
+    "check_function": "check_last_applied_monotonic",
+    "provenance": {
+      "paper": "Raft applied-index monotonicity; doc/detsim-raft-mock.md \u00a72 mock apply callback ordering",
+      "commits": [],
+      "issues": [],
+      "code_refs": [
+        "src/raft.h:948",
+        "src/detsim/detsim_raft_mock.c:129-140,442,465"
+      ]
+    }
+  },
+  {
+    "id": "PROP-05",
+    "name": "read_index_within_log",
+    "category": "P1",
+    "kind": "state",
+    "statement": "For every registered database, whenever mock.jobs_head and mock.jobs_tail are both NULL, db.read_index <= mock.last_index.",
+    "check_function": "check_read_index_within_log",
+    "provenance": {
+      "paper": "Read linearization must not exceed the node's accepted Raft log index; doc/detsim-raft-mock.md \u00a72,\u00a73",
+      "commits": [],
+      "issues": [],
+      "code_refs": [
+        "src/leader.c:49-52,646",
+        "src/detsim/detsim_raft_mock.c:129-163"
+      ]
+    }
+  },
+  {
+    "id": "PROP-06",
+    "name": "read_index_monotonic_in_term",
+    "category": "P2",
+    "kind": "transition",
+    "statement": "Within an unchanged Raft term, between quiescent observations with an empty mock job queue, each database identified by address and cookie has nondecreasing db.read_index; term changes may reset read_index.",
+    "check_function": "check_read_index_monotonic_in_term",
+    "provenance": {
+      "paper": "Raft read-index monotonicity within a term and invalidation on leadership change; src/server.c:45-60",
+      "commits": [],
+      "issues": [],
+      "code_refs": [
+        "src/leader.c:49-52,646",
+        "src/server.c:45-60",
+        "src/db.h:20"
+      ]
+    }
+  },
+  {
+    "id": "PROP-07",
+    "name": "registry_size_matches",
+    "category": "P3",
+    "kind": "state",
+    "statement": "For every readable registry, registry.size equals the number of database nodes in the circular registry.dbs queue, with bounded walk treating malformed or oversized lists as cannot judge.",
+    "check_function": "check_registry_size_matches",
+    "provenance": {
+      "paper": "Registry queue/size structural invariant mined from source; doc/detsim-raft-mock.md \u00a73 root registry",
+      "commits": [],
+      "issues": [],
+      "code_refs": [
+        "src/registry.c:20-67",
+        "src/registry.h:17-27",
+        "src/db.h:12-28"
+      ]
+    }
+  },
+  {
+    "id": "PROP-08",
+    "name": "active_leader_pending_consistency",
+    "category": "P3",
+    "kind": "state",
+    "statement": "For every registered database, if db.active_leader is NULL then db.pending_queue is empty, and if db.active_leader is non-NULL then db.active_leader->db equals the database address.",
+    "check_function": "check_active_leader_pending_consistency",
+    "provenance": {
+      "paper": "Leader write serialization queue and active-writer ownership invariant mined from src/leader.c and doc/detsim-raft-mock.md \u00a75",
+      "commits": [],
+      "issues": [],
+      "code_refs": [
+        "src/leader.c:80-118,338-365,470-495,580-601",
+        "src/db.h:22-25"
+      ]
+    }
+  },
+  {
+    "id": "PROP-09",
+    "name": "single_node_leader",
+    "category": "P1",
+    "kind": "state",
+    "statement": "Whenever mock.started is true, raft.state is RAFT_LEADER (3) and raft.configuration.n is 1.",
+    "check_function": "check_single_node_leader",
+    "provenance": {
+      "paper": "Single-node always-leader mock contract; doc/detsim-raft-mock.md \u00a72",
+      "commits": [],
+      "issues": [],
+      "code_refs": [
+        "src/detsim/detsim_raft_mock.c:279-303,363-365",
+        "src/raft.h:775-779",
+        "src/detsim/detsim_node_main.c:39-55"
+      ]
+    }
+  },
+  {
+    "id": "PROP-10",
+    "name": "mock_job_queue_consistency",
+    "category": "P3",
+    "kind": "state",
+    "statement": "In the readable mock state, mock.jobs_head is NULL iff mock.jobs_tail is NULL, and if mock.idle_initialized is true and the job queue is nonempty then mock.idle_running is true.",
+    "check_function": "check_mock_job_queue_consistency",
+    "provenance": {
+      "paper": "DetSim mock asynchronous FIFO/idle callback contract; doc/detsim-raft-mock.md \u00a72",
+      "commits": [],
+      "issues": [],
+      "code_refs": [
+        "src/detsim/detsim_raft_mock.c:71-104,153-163,182-199"
+      ]
+    }
+  },
+  {
+    "id": "PROP-11",
+    "name": "null_wire_type",
+    "category": "P1",
+    "kind": "state",
+    "statement": "A SQL NULL value is encoded with type SQLITE_NULL on the wire regardless of declared column type.",
+    "check_function": "check_null_wire_type"
+  },
+  {
+    "id": "PROP-12",
+    "name": "failed_exec_txn_write",
+    "category": "P1",
+    "kind": "state",
+    "statement": "A failed EXEC must not leave a write transaction open on the connection.",
+    "check_function": "check_failed_exec_txn_write"
+  },
+  {
+    "id": "PROP-13",
+    "name": "close_shm_lock",
+    "category": "P1",
+    "kind": "state",
+    "statement": "The last connection closing a database must not hold the WAL write lock.",
+    "check_function": "check_close_shm_lock"
+  }
+]
