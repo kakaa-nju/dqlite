@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """3-hour DetSim-agent bug hunt on the adapted single-node dqlite build."""
 import json
+import os
 import sys
 import time
 import traceback
@@ -12,12 +13,12 @@ sys.path.insert(0, str(ROOT / "DetSim-agent/src"))
 from tools.detsim import DetSimTool, DetSimOptions
 from tools.base import ToolContext
 
-DETSIM_ROOT = ROOT / "DetSim-agent/DetSim"
+DETSIM_ROOT = Path(os.environ.get("DETSIM_ROOT", str(ROOT / "DetSim-agent/DetSim")))
 REPO = ROOT / "sut/dqlite"
 ART = ROOT / "DetSim-agent/output/dqlite-opencode-e2e/artifacts"
-LOG = Path("/tmp/dqlite-3h-hunt.log")
-RESULTS = Path("/tmp/dqlite-3h-hunt-results.jsonl")
-HUNT = Path("/tmp/dqlite-3h-hunt")
+HUNT = Path(os.environ.get("DQLITE_HUNT_ROOT", "/tmp/dqlite-3h-hunt"))
+LOG = HUNT.parent / (HUNT.name + ".log")
+RESULTS = HUNT.parent / (HUNT.name + "-results.jsonl")
 HUNT.mkdir(parents=True, exist_ok=True)
 CONFIGS = HUNT / "configs"
 CONFIGS.mkdir(exist_ok=True)
@@ -80,6 +81,7 @@ def run_phase(name, mode, nodes, strategy, budget):
                 startup_timeout=180,
                 validate_budget=budget,
                 validate_strategy=strategy,
+                validate_cli="dfs 30" if strategy == "dfs" else None,
                 snapshot_backend="pages",
             )
         )
@@ -135,34 +137,51 @@ def run_phase(name, mode, nodes, strategy, budget):
 def main():
     LOG.write_text("", encoding="utf-8")
     RESULTS.write_text("", encoding="utf-8")
-    log(f"HUNT START deadline={datetime.fromtimestamp(DEADLINE, timezone.utc).isoformat()}")
+    log(f"HUNT START deadline={datetime.fromtimestamp(DEADLINE, timezone.utc).isoformat()} DETSIM_ROOT={DETSIM_ROOT} tracer={(DETSIM_ROOT / 'tracer').resolve()}")
     plans = [
         ("fixed-simple-c3-bfs", "simple", 2, "bfs", 2700),
         ("fixed-prepared-c3-bfs", "prepared", 2, "bfs", 1200),
         ("fixed-stream-c3-bfs", "stream", 2, "bfs", 1200),
         ("fixed-returning-c3-bfs", "returning", 2, "bfs", 1200),
         ("fixed-nulls-c3-bfs", "nulls", 2, "bfs", 1200),
-        ("fixed-multi-c3-bfs", "multi", 3, "bfs", 1200),
     ]
+    start_failures = 0
     for name, mode, nodes, strategy, budget in plans:
         if time.time() >= DEADLINE - 45:
             break
-        run_phase(name, mode, nodes, strategy, budget)
+        record = run_phase(name, mode, nodes, strategy, budget)
+        if record and record.get("status") == "failed" and "could not start" in record.get("summary", ""):
+            start_failures += 1
+            if start_failures >= 5:
+                log("HUNT ABORTED: five consecutive DetSim start failures")
+                return
+        else:
+            start_failures = 0
 
+    # NP=2 tracer only; the multi-client (nodes=3) workload needs an NP=3
+    # tracer and is intentionally excluded from this run.
     workloads = [
         ("simple", 2),
         ("prepared", 2),
         ("stream", 2),
         ("returning", 2),
         ("nulls", 2),
-        ("multi", 3),
     ]
     strategies = ["rand", "dfs", "bfs"]
     i = 0
     while time.time() < DEADLINE - 45:
         mode, nodes = workloads[i % len(workloads)]
         strategy = strategies[(i // len(workloads)) % len(strategies)]
-        run_phase(f"loop-{i}-{mode}-c3-{strategy}", mode, nodes, strategy, 300)
+        record = run_phase(
+            f"loop-{i}-{mode}-c3-{strategy}", mode, nodes, strategy, 300
+        )
+        if record and record.get("status") == "failed" and "could not start" in record.get("summary", ""):
+            start_failures += 1
+            if start_failures >= 5:
+                log("HUNT ABORTED: five consecutive DetSim start failures")
+                return
+        else:
+            start_failures = 0
         i += 1
     log(f"HUNT DONE after {i} loop phases")
     (HUNT / "DONE.json").write_text(
