@@ -1,0 +1,14 @@
+{
+  "Loglevel": 1,
+  "Nodes": 2,
+  "Tracee": [
+    ["build-detsim/dqlite-detsim-node", "1", "127.0.0.1:9120", "/tmp/dqlite-detsim-e2e"],
+    ["build-detsim/dqlite-detsim-client", "127.0.0.1:9120", "simple"]
+  ],
+  "Addr": ["127.0.0.1", "127.0.0.2"],
+  "WorkingDir": "/tmp",
+  "RuntimeProfile": {
+    "fixed_layout": true,
+    "startup_syscalls": [10, 10]
+  }
+}

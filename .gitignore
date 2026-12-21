@@ -36,3 +36,5 @@ compile_commands.json
 contrib/build/
 contrib/prefix/
 build-detsim/
+/memory/
+/sstate/

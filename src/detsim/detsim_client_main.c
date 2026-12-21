@@ -12,6 +12,7 @@
  */
 
 #include "client/protocol.h"
+#include "protocol.h"
 #include "transport.h"
 
 #include <errno.h>
@@ -335,6 +336,121 @@ static int multi_mode(struct client_proto *client, const char *role)
     return 0;
 }
 
+static int nulls_mode(struct client_proto *client)
+{
+    uint64_t affected = 0;
+    int rv = exec_sql(client,
+                      "CREATE TABLE nulls (i INTEGER, t TEXT, r REAL, b BLOB, "
+                      "flag BOOLEAN, dt DATETIME, d DATE, ts TIMESTAMP)",
+                      &affected);
+    if (rv == 0)
+        rv = exec_sql(client,
+                      "INSERT INTO nulls VALUES "
+                      "(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+                      &affected);
+    if (rv == 0)
+        rv = exec_sql(client,
+                      "INSERT INTO nulls VALUES "
+                      "(0, '', 0.0, x'00', 0, '', '', '')",
+                      &affected);
+    if (rv != 0) return rv;
+    rv = clientSendQuerySQL(client, "SELECT * FROM nulls ORDER BY rowid",
+                            NULL, 0, NULL);
+    if (rv != 0) return rv;
+    unsigned row_index = 0;
+    bool done = false;
+    do {
+        struct rows rows = {0};
+        rv = clientRecvRows(client, &rows, &done, NULL);
+        if (rv != 0) {
+            clientCloseRows(&rows);
+            return rv;
+        }
+        for (struct row *row = rows.next; row != NULL; row = row->next) {
+            row_index++;
+            if (row_index == 1) {
+                for (unsigned i = 0; i < 8; i++) {
+                    if (row->values[i].type != SQLITE_NULL) {
+                        fprintf(stderr, "NULLS_FAIL row=1 col=%u type=%d\n", i,
+                                row->values[i].type);
+                        clientCloseRows(&rows);
+                        return DQLITE_CLIENT_PROTO_ERROR;
+                    }
+                }
+            } else if (row_index == 2) {
+                if (row->values[4].type != DQLITE_BOOLEAN ||
+                    row->values[5].type != DQLITE_ISO8601 ||
+                    row->values[6].type != DQLITE_ISO8601 ||
+                    row->values[7].type != DQLITE_ISO8601) {
+                    fprintf(stderr,
+                            "NULLS_FAIL typed row: flag=%d datetime=%d date=%d "
+                            "timestamp=%d\n",
+                            row->values[4].type, row->values[5].type,
+                            row->values[6].type, row->values[7].type);
+                    clientCloseRows(&rows);
+                    return DQLITE_CLIENT_PROTO_ERROR;
+                }
+            }
+        }
+        clientCloseRows(&rows);
+    } while (!done);
+    if (row_index != 2) return DQLITE_CLIENT_PROTO_ERROR;
+    puts("NULLS_OK");
+    return 0;
+}
+
+static int returning_mode(struct client_proto *client)
+{
+    uint64_t affected = 0;
+    int rv = exec_sql(client,
+                      "CREATE TABLE ret (id INTEGER PRIMARY KEY, n INTEGER)",
+                      &affected);
+    if (rv != 0) return rv;
+    uint64_t dummy = 0;
+    rv = clientSendExecSQL(
+        client, "INSERT INTO ret (id, n) VALUES (1, 10) RETURNING n", NULL, 0,
+        NULL);
+    if (rv != 0) return rv;
+    rv = clientRecvResult(client, NULL, &dummy, NULL);
+    if (rv != DQLITE_CLIENT_PROTO_RECEIVED_FAILURE ||
+        client->errcode != SQLITE_ERROR ||
+        client->errmsg == NULL ||
+        strstr(client->errmsg, "rows yielded") == NULL) {
+        fprintf(stderr, "RETURNING_FAIL response rv=%d code=%" PRIu64 " msg=%s\n",
+                rv, client->errcode,
+                client->errmsg != NULL ? client->errmsg : "");
+        return DQLITE_CLIENT_PROTO_ERROR;
+    }
+    int64_t count = 0, sum = 0;
+    rv = query_count_sum(
+        client, "SELECT COUNT(*), COALESCE(SUM(n), 0) FROM ret", &count, &sum);
+    if (rv != 0) {
+        report_error("returning verify", client, rv);
+        return rv;
+    }
+    if (count != 0 || sum != 0) {
+        fprintf(stderr,
+                "RETURNING_FAIL rejected write took effect: count=%" PRId64
+                " sum=%" PRId64 "\n",
+                count, sum);
+        return DQLITE_CLIENT_PROTO_ERROR;
+    }
+    rv = exec_sql(client, "INSERT INTO ret (id, n) VALUES (2, 20)", &affected);
+    if (rv != 0) return rv;
+    rv = query_count_sum(
+        client, "SELECT COUNT(*), COALESCE(SUM(n), 0) FROM ret", &count, &sum);
+    if (rv != 0) return rv;
+    if (count != 1 || sum != 20) {
+        fprintf(stderr,
+                "RETURNING_FAIL connection unusable: count=%" PRId64
+                " sum=%" PRId64 "\n",
+                count, sum);
+        return DQLITE_CLIENT_PROTO_ERROR;
+    }
+    puts("RETURNING_OK");
+    return 0;
+}
+
 static int snapshot_mode(struct client_proto *client)
 {
     uint64_t affected = 0;
@@ -405,7 +521,7 @@ static int snapshot_mode(struct client_proto *client)
 int main(int argc, char **argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s <address> [simple|prepared|stream|multi A|B|snapshot]\n",
+        fprintf(stderr, "usage: %s <address> [simple|prepared|stream|multi A|B|snapshot|nulls|returning]\n",
                 argv[0]);
         return 2;
     }
@@ -424,6 +540,10 @@ int main(int argc, char **argv)
             rv = prepared_mode(&client);
         } else if (strcmp(mode, "stream") == 0) {
             rv = stream_mode(&client);
+        } else if (strcmp(mode, "nulls") == 0) {
+            rv = nulls_mode(&client);
+        } else if (strcmp(mode, "returning") == 0) {
+            rv = returning_mode(&client);
         } else if (strcmp(mode, "multi") == 0) {
             if (argc < 4 || (argv[3][0] != 'A' && argv[3][0] != 'B')) {
                 fprintf(stderr, "multi mode requires role A or B\n");
