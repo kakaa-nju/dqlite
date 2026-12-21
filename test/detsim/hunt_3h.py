@@ -3,6 +3,7 @@
 import json
 import os
 import random
+import shutil
 import sys
 import time
 import traceback
@@ -141,6 +142,23 @@ def run_phase(name, mode, nodes, strategy, budget, depth=None, extra_args=None):
             vfile = HUNT / f"VIOLATION-{name}-{int(time.time())}.json"
             vfile.write_text(json.dumps(record, indent=2, default=str), encoding="utf-8")
             log(f"VIOLATION FOUND in {name}: {validation.get('violations')} -> {vfile}")
+        else:
+            # Each 180s BFS can leave a ~200MB cli log and a multi-GB state
+            # store.  Keep both on a violation for triage; for an ordinary
+            # negative phase only report.json and the summary stream matter.
+            for artifact in (
+                out / "detsim-cli.log",
+                out / "check.so",
+                out / "choose.so",
+            ):
+                try:
+                    artifact.unlink()
+                except OSError:
+                    pass
+            for state_name in ("memory", "sstate"):
+                state_dir = CONFIGS / state_name
+                if state_dir.is_dir():
+                    shutil.rmtree(state_dir, ignore_errors=True)
         return record
     except Exception as exc:
         log(f"ERROR {name}: {type(exc).__name__}: {exc}")
