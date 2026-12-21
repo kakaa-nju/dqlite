@@ -38,8 +38,9 @@
 | `pwritev` | 从 guest iovec 暂存后按显式 offset 写入虚拟文件，不改变 offset | 已实现，fixture 覆盖多 iovec |
 | `memfd_create` | 创建不可命名的匿名虚拟 regular file；支持读写、`ftruncate`、`fstat`，关闭最后一个引用时清理隐藏 inode | **基础实现**；不支持 seals/共享映射，见 §3 |
 | `mremap` | 仅放行私有匿名映射的搬迁/扩缩（含 `MREMAP_FIXED` 目标检查），由 guest kernel 完成映射变化 | 已实现，fixture 覆盖 MAYMOVE 扩页 |
+| `eventfd` / `eventfd2` | 每 fd 64 位计数器；`EFD_NONBLOCK`、`EFD_CLOEXEC`、`EFD_SEMAPHORE`；溢出/空读 `EAGAIN`；poll/select/epoll 可读可写就绪；阻塞读写进入 pending I/O；关闭与快照序列化 | 已实现，fixture 覆盖基础读写、semaphore、溢出、poll/select/epoll 与关闭 |
 
-本次 fixture：[`tests/fs_ext/fs_ext.c`](../../../DetSim-agent/DetSim/tests/fs_ext/fs_ext.c)，在 NP=1 的 DetSim 下完整跑通并输出 `FSEXT_OK`。覆盖 `mkdir`、`statx`、`openat`、`fallocate`、`pwrite64`、`pread64`、`pwritev`、`fadvise64`、`flock`、`memfd_create`、`ftruncate`、`mremap`、`munmap`、`rmdir`、`unlink`。原有 `tests/fs` 回归仍通过。
+本次 fixture：[`tests/fs_ext/fs_ext.c`](../../../DetSim-agent/DetSim/tests/fs_ext/fs_ext.c) 和 [`tests/eventfd/eventfd.c`](../../../DetSim-agent/DetSim/tests/eventfd/eventfd.c)，在 NP=1 的 DetSim 下分别输出 `FSEXT_OK`、`EVENTFD_OK`。`fs_ext` 覆盖 `mkdir`、`statx`、`openat`、`fallocate`、`pwrite64`、`pread64`、`pwritev`、`fadvise64`、`flock`、`memfd_create`、`ftruncate`、`mremap`、`munmap`、`rmdir`、`unlink`；`eventfd` 覆盖 eventfd2/legacy eventfd、读写/异常、semaphore、溢出、poll/select/epoll、fcntl 标志、关闭和错误路径。
 
 ### C. 不通过“补 syscall”解决，而由 dqlite 适配层裁剪/替换
 
@@ -49,7 +50,6 @@
 | libuv 工作队列与 DNS | `uv_queue_work`、`uv_getaddrinfo`、`pthread_create` | 用单线程延迟队列和非阻塞数值 IPv4 transport 替换；不是 syscall 清单的新增项 |
 | Linux AIO | `io_setup`、`io_submit`、`io_getevents`、`io_destroy` | 用内存 `raft_io` 替换 `raft_uv` 磁盘后端；不在 DetSim 模拟 Linux AIO |
 | `io_uring` | `io_uring_setup`、`io_uring_enter` | 固定 libuv 构建关闭 io_uring；DetSim 不实现 io_uring |
-| eventfd | `eventfd2` | 按任务约定由其他工作处理；本清单不实现 |
 | `dup`/`dup2` | 主要来自 munit 测试框架对 stderr 的捕获；dqlite `src/` 没有直接调用 | 当前不实现；若要让 munit 测试框架整体跑在 DetSim 中，再单独设计共享 open-file-description 的 dup 语义 |
 | `execve`/`exit_group` | 测试启动器/进程退出 | DetSim 以配置的 tracee/prelude 启动，`exit_group` 按设计阻塞；dqlite 实验节点不依赖正常退出路径 |
 
@@ -60,19 +60,18 @@
    - 需要 dqlite 适配层把 WAL-index 的共享内存改为 heap/私有映射实现（保留 shadow/publish/rollback 语义），或另行设计 DetSim 对共享映射的捕获与回写语义；这是后续适配的第一优先级，不是本清单遗漏的简单 syscall。
 2. **`mremap` 仅限匿名私有映射**：上述 VFS 对 file/shared 映射的 `mremap` 仍不支持；即使强制以 private 映射，也需要同时维护 file-backed provenance 与共享语义。
 3. **PV 与内存模型限制**：DetSim 的虚拟内存快照只允许私有映射，且不提供 MAP_SHARED 下两个真实连接间的写回一致性；如果 dqlite 的共享索引改为私有/堆结构，这部分一致性改由单线程回调与拷贝逻辑实现，需作为 dqlite 适配验证目标。
-4. `eventfd2` 的平台支持仍是 dqlite 运行时前置条件（不在本清单实现范围内）。
-5. `dup`/`dup2`、`statx` 的更完整 flags、`fallocate` 高级模式、真正跨进程 `flock` 等待等仍是能力边界；若后续测试触发再扩展。
+4. `dup`/`dup2`、`statx` 的更完整 flags、`fallocate` 高级模式、真正跨进程 `flock` 等待等仍是能力边界；若后续测试触发再扩展。`eventfd2` 已实现，不再是前置阻塞。
 
 ## 3. 验证记录
 
 - DetSim 编译：`make NP=1 -j4` 成功。
-- 新增 fixture：`tests/fs_ext/fs_ext.c`，`tests/fs_ext/fs_ext.json`，`tests/fs_ext/Makefile`。
-- 运行：NP=1 tracer + 160 步 batch，输出 `FSEXT_OK`，无 `DetSim state/execution error`/assertion。
-- 旧回归：`tests/fs` 在 NP=1 tracer 下无诊断错误。
-- 尚未在 DetSim 中运行真实 dqlite：`MAP_SHARED` VFS 适配、eventfd、单线程 libuv runner 及其余 dqlite 适配尚未完成；dynamic 的 2M event 结果也只是 host 测试采样，不是 DetSim 模拟执行结果。
+- 新增 fixture：`tests/fs_ext/fs_ext.c`、`tests/eventfd/eventfd.c` 及各自 JSON/Makefile。
+- 运行：NP=1 tracer 下 `fs_ext` 输出 `FSEXT_OK`；`eventfd` 输出 `EVENTFD_OK`，无 `DetSim state/execution error`/assertion。
+- 完整 `tests/run_all.sh` 回归通过（包括 `tests/eventfd`；3 dedicated suites + 39 generic cases，0 failures）。
+- 尚未在 DetSim 中运行真实 dqlite：`MAP_SHARED` VFS 适配、单线程 libuv runner 及其余 dqlite 适配尚未完成；dynamic 的 2M event 结果也只是 host 测试采样，不是 DetSim 模拟执行结果。
 
 ## 4. 下一步建议
 
 1. 先做 dqlite VFS 的 WAL-index 适配：把 memfd + shared/private mmap + remap 的 shadow/publish/rollback 替换成单线程安全、可被 DetSim 快照的堆内存模型（不改变 SQLite 事务/WAL 语义）。这是将 §D.1 解除的必要工作。
-2. 接入 eventfd 支持后，按适配方案替换启动线程、工作队列和 raft_io，确认不再依赖 Linux AIO/io_uring/共享映射。
+2. eventfd2 已有环境支持；按适配方案替换启动线程、工作队列和 raft_io，确认不再依赖 Linux AIO/io_uring/共享映射。
 3. 用 dynamic 工具的同一组命令在最终 fixture/runner 上复跑，确认系统调用直方图中只剩已支持项，且无额外线程/AIO/共享 VMA。

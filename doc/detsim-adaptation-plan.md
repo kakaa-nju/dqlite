@@ -42,7 +42,7 @@
 
 以基线源码为准：
 
-1. **libuv 的基础 eventfd**：事件循环本身会调用 `eventfd2`；即使删掉业务线程也还在。DetSim 当前在 `src/core/syscall/dispatcher.cpp` 将 `eventfd`/`eventfd2` 归为 unsupported。
+1. **libuv 的基础 eventfd**：事件循环本身会调用 `eventfd2`；即使删掉业务线程也还在。**DetSim 已在本轮环境支持中实现 `eventfd`/`eventfd2`**（每 fd 64 位计数器、`EFD_NONBLOCK`/`EFD_CLOEXEC`/`EFD_SEMAPHORE`、poll/select/epoll 就绪、阻塞 pending I/O、快照序列化；见 `tests/eventfd`）。尚需把固定版本的 libuv 探针实际跑过 DetSim。
 2. **libuv 的 io_uring 探测**：调研机器上的 libuv 1.48.0 默认调用 `io_uring_setup`。`UV_USE_IO_URING=0` 可关闭，但需要固定到构建/运行配置并验证。
 3. **线程与工作队列**：节点启动线程、SQLite step/query 的 `async_work`、raft 磁盘工作、角色管理、阻塞 connect、DNS 都会创建线程/异步队列。DetSim 的带超时 futex 未建模，所以本方案走严格单线程。
 4. **Linux AIO/eventfd 的 raft 磁盘层**：`io_setup`/`io_submit`/`io_getevents` 以及 raft writer 自己创建的 eventfd 不适合当前 DetSim。直接替换 raft 的设备层比在 DetSim 完整模拟 Linux AIO 便宜。
@@ -75,17 +75,17 @@ DetSim 负责在这些 tracee 之间调度、虚拟化 TCP 缓冲区、时间和
 
 ### WP0：运行时门槛（优先于改 dqlite）
 
-**推荐方案：给 DetSim 增加 eventfd2 模型。**
+**推荐方案：给 DetSim 增加 eventfd2 模型（已实现，2026-12-21）。**
 
-事件循环会无条件使用它，而 eventfd 的语义比 Linux AIO 小得多：
+事件循环会无条件使用它，而 eventfd 的语义比 Linux AIO 小得多。当前 DetSim 实现包含：
 
-- 64 位计数器；`read` 返回当前值并清零，空时阻塞或 `-EAGAIN`；
-- `write` 加值，满足不溢出；
-- 可 `epoll_ctl`，写后变为可读；读空后撤销可读；
-- 支持 `EFD_CLOEXEC`、`EFD_NONBLOCK`、`EFD_SEMAPHORE`（第一版可只支持前两者并明确拒绝 semaphore）；
-- 写入 fd/缓冲区/等待者都要随状态快照保存、恢复、克隆。
+- 每 fd 64 位计数器；`read` 返回当前值并清零，空读 `-EAGAIN`，`EFD_SEMAPHORE` 每次返回 1；
+- `write` 加值，溢出返回 `-EAGAIN`，值 `UINT64_MAX` 或长度非 8 返回 `-EINVAL`；
+- `EPOLLIN`（计数非零）与 `EPOLLOUT`（计数未满）就绪，接入 poll/select/epoll 及阻塞 pending I/O 唤醒；
+- 支持 `EFD_CLOEXEC`、`EFD_NONBLOCK`、`EFD_SEMAPHORE`；
+- 计数器、semaphore 标志随虚拟文件系统状态快照保存/恢复；关闭时删除 descriptor 和计数器。
 
-这属于 DetSim 平台适配，不是 dqlite 代码改动。备选方案是把本实验构建所用 libuv 的 async 唤醒改为 pipe（DetSim 已支持 pipe），但需要维护依赖补丁；不建议同时改 DetSim 和 libuv。
+这属于 DetSim 平台适配，不是 dqlite 代码改动，已验证于 `DetSim/tests/eventfd`。下一步仍需把固定版本 libuv 的最小探针在 DetSim 下完整跑过。
 
 同时：
 
