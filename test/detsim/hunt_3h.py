@@ -208,7 +208,10 @@ def generate_workload(seed):
         ]
     lines.append("Q SELECT id,v,t,flag,dt FROM fuzz ORDER BY id")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return path
+    # DetSim's virtual filesystem does not expose arbitrary host /tmp files to
+    # the tracee; pass the workload through argv instead.  The file above is
+    # kept for host inspection/reproduction.
+    return "inline:" + "|".join(lines)
 
 
 def main():
@@ -248,7 +251,7 @@ def main():
             2,
             "bfs",
             180,
-            extra_args=[str(workload)],
+            extra_args=[workload],
         )
         if record and record.get("status") == "failed" and "could not start" in record.get("summary", ""):
             start_failures += 1

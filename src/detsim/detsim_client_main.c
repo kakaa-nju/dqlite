@@ -461,63 +461,91 @@ static int returning_mode(struct client_proto *client)
  * Blank lines and '#' comments are ignored.  This gives the hunter a way to
  * feed fresh SQL/txn/constraint workloads without rebuilding the client.
  */
-static int script_mode(struct client_proto *client, const char *path)
+static int script_exec_line(struct client_proto *client, char *line,
+                            unsigned *steps)
 {
-    FILE *f = fopen(path, "r");
-    if (f == NULL) {
-        fprintf(stderr, "script open failed: %s: %s\n", path, strerror(errno));
-        return 1;
+    size_t len = strlen(line);
+    while (len > 0 &&
+           (line[len - 1] == '\n' || line[len - 1] == '\r' ||
+            line[len - 1] == ' ' || line[len - 1] == '\t')) {
+        line[--len] = '\0';
     }
-    char line[4096];
+    char *p = line;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '\0' || *p == '#') return 0;
+    if (strlen(p) < 3 || p[1] != ' ') return 0;
+    const char kind = p[0];
+    const char *sql = p + 2;
+    int rv = 0;
+    if (kind == 'E' || kind == 'X') {
+        uint64_t affected = 0;
+        rv = send_sql(client, sql, &affected);
+        if (kind == 'E' && rv != 0) {
+            report_error("script exec", client, rv);
+            return rv;
+        }
+        if (kind == 'X') {
+            if (rv == 0) {
+                fprintf(stderr, "script expected failure: %s\n", sql);
+                return DQLITE_CLIENT_PROTO_ERROR;
+            }
+            rv = 0; /* expected error response; next request must work */
+        }
+    } else if (kind == 'Q') {
+        rv = clientSendQuerySQL(client, sql, NULL, 0, NULL);
+        if (rv == 0) {
+            bool done = false;
+            do {
+                struct rows rows = {0};
+                rv = clientRecvRows(client, &rows, &done, NULL);
+                clientCloseRows(&rows);
+            } while (rv == 0 && !done);
+        }
+        if (rv != 0) {
+            report_error("script query", client, rv);
+            return rv;
+        }
+    } else {
+        fprintf(stderr, "script: bad line kind '%c'\n", kind);
+        return 2;
+    }
+    (*steps)++;
+    return 0;
+}
+
+/*
+ * Script mode accepts either a file path or "inline:<lines separated by |>".
+ * Inline is needed under DetSim: its virtual filesystem does not expose an
+ * arbitrary host /tmp path to the tracee, while argv strings do reach it.
+ */
+static int script_mode(struct client_proto *client, const char *source)
+{
     unsigned steps = 0;
     int rv = 0;
-    while (fgets(line, sizeof(line), f) != NULL) {
-        size_t len = strlen(line);
-        while (len > 0 &&
-               (line[len - 1] == '\n' || line[len - 1] == '\r')) {
-            line[--len] = '\0';
+    if (strncmp(source, "inline:", 7) == 0) {
+        char *buffer = strdup(source + 7);
+        if (buffer == NULL) return 1;
+        char *save = NULL;
+        for (char *line = strtok_r(buffer, "|", &save); line != NULL;
+             line = strtok_r(NULL, "|", &save)) {
+            rv = script_exec_line(client, line, &steps);
+            if (rv != 0) break;
         }
-        if (len < 3 || line[0] == '#') continue;
-        const char kind = line[0];
-        const char *sql = line + 2;
-        if (line[1] != ' ' || sql[0] == '\0') continue;
-        if (kind == 'E' || kind == 'X') {
-            uint64_t affected = 0;
-            rv = send_sql(client, sql, &affected);
-            if (kind == 'E' && rv != 0) {
-                report_error("script exec", client, rv);
-                break;
-            }
-            if (kind == 'X') {
-                if (rv == 0) {
-                    fprintf(stderr, "script expected failure: %s\n", sql);
-                    rv = DQLITE_CLIENT_PROTO_ERROR;
-                    break;
-                }
-                rv = 0; /* expected error response; next request must work */
-            }
-        } else if (kind == 'Q') {
-            rv = clientSendQuerySQL(client, sql, NULL, 0, NULL);
-            if (rv == 0) {
-                bool done = false;
-                do {
-                    struct rows rows = {0};
-                    rv = clientRecvRows(client, &rows, &done, NULL);
-                    clientCloseRows(&rows);
-                } while (rv == 0 && !done);
-            }
-            if (rv != 0) {
-                report_error("script query", client, rv);
-                break;
-            }
-        } else {
-            fprintf(stderr, "script: bad line kind '%c'\n", kind);
-            rv = 2;
-            break;
+        free(buffer);
+    } else {
+        FILE *f = fopen(source, "r");
+        if (f == NULL) {
+            fprintf(stderr, "script open failed: %s: %s\n", source,
+                    strerror(errno));
+            return 1;
         }
-        steps++;
+        char line[4096];
+        while (fgets(line, sizeof(line), f) != NULL) {
+            rv = script_exec_line(client, line, &steps);
+            if (rv != 0) break;
+        }
+        fclose(f);
     }
-    fclose(f);
     if (rv != 0) return rv;
     printf("SCRIPT_OK steps=%u\n", steps);
     return 0;

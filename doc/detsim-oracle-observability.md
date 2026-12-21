@@ -40,7 +40,8 @@ DetSim-agent 侧同时把 `Unmodeled syscall: syscall 234`（`tgkill`/SIGABRT）
 
 - BFS 每个固定 workload 只运行一次；已耗尽的状态空间不再重复跑；
 - 旧版的 `rand`/`dfs` 即使加深也只会回到浅层状态（实测 `rand 100/200` 每阶段约 150–180 unique，`dfs 120` 约 2507 unique，远低于一次 BFS 的 8k–13k），因此循环阶段改为 **生成新的随机 SQL workload**：
-  - `detsim_client_main.c` 新增 `script <file>` 模式，支持 `E`（成功 exec）、`X`（预期失败 exec）、`Q`（query drain）；
+  - `detsim_client_main.c` 新增 `script <file|inline:...>` 模式，支持 `E`（成功 exec）、`X`（预期失败 exec）、`Q`（query drain）；
+  - 由于 DetSim 的虚拟文件系统不暴露宿主 `/tmp` 文件给 tracee，hunt 通过 `inline:` argv 传 workload（`|` 分隔语句），同时在 `workloads/seed-N.sql` 留一份供宿主复现；
   - `hunt_3h.py::generate_workload(seed)` 生成确定性的 CREATE/INSERT/UPDATE/DELETE/预期约束失败/BEGIN-COMMIT/查询序列；
   - 每个 seed 做一次 BFS 后切换下一个 seed，持续生成新的状态图直到 deadline；
 - 连续 5 次 DetSim 启动失败自动中止，避免 NP 不匹配空转；
