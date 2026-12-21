@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""3-hour DetSim-agent bug hunt on the adapted single-node dqlite build."""
+import json
+import sys
+import time
+import traceback
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[4]
+sys.path.insert(0, str(ROOT / "DetSim-agent/src"))
+from tools.detsim import DetSimTool, DetSimOptions
+from tools.base import ToolContext
+
+DETSIM_ROOT = ROOT / "DetSim-agent/DetSim"
+REPO = ROOT / "sut/dqlite"
+ART = ROOT / "DetSim-agent/output/dqlite-opencode-e2e/artifacts"
+LOG = Path("/tmp/dqlite-3h-hunt.log")
+RESULTS = Path("/tmp/dqlite-3h-hunt-results.jsonl")
+HUNT = Path("/tmp/dqlite-3h-hunt")
+HUNT.mkdir(parents=True, exist_ok=True)
+CONFIGS = HUNT / "configs"
+CONFIGS.mkdir(exist_ok=True)
+DEADLINE = time.time() + 3 * 3600
+NODE = REPO / "build-detsim/dqlite-detsim-node"
+CLIENT = REPO / "build-detsim/dqlite-detsim-client"
+
+
+def log(msg):
+    line = f"[{datetime.now(timezone.utc).isoformat(timespec='seconds')}] {msg}"
+    print(line, flush=True)
+    with LOG.open("a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+def make_config(mode, port):
+    addr = f"127.0.0.1:{port}"
+    tracees = [[str(NODE), "1", addr, "/tmp/dqlite-hunt-node-data"]]
+    if mode == "multi":
+        tracees += [
+            [str(CLIENT), addr, "multi", "A"],
+            [str(CLIENT), addr, "multi", "B"],
+        ]
+        n = 3
+    else:
+        tracees += [[str(CLIENT), addr, mode]]
+        n = 2
+    payload = {
+        "Loglevel": 1,
+        "Nodes": n,
+        "Tracee": tracees,
+        "Addr": ["127.0.0.1"] + [f"127.0.0.{i + 2}" for i in range(1, n)],
+        "WorkingDir": "/tmp",
+        "RuntimeProfile": {
+            "fixed_layout": True,
+            "startup_syscalls": [10] * n,
+        },
+    }
+    path = CONFIGS / f"{mode}.json"
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return path, n
+
+
+def run_phase(name, mode, nodes, strategy, budget):
+    remaining = DEADLINE - time.time()
+    if remaining < 45:
+        return None
+    budget = min(float(budget), remaining - 15)
+    out = HUNT / f"{int(time.time())}-{name}"
+    out.mkdir(parents=True, exist_ok=True)
+    config, _ = make_config(mode, 9200 + (int(time.time()) % 500))
+    log(f"START {name} mode={mode} nodes={nodes} strategy={strategy} budget={budget:.0f}s config={config}")
+    started = time.time()
+    try:
+        tool = DetSimTool(
+            DetSimOptions(
+                detsim_root=str(DETSIM_ROOT),
+                nodes=nodes,
+                explorer_timeout=180,
+                startup_timeout=180,
+                validate_budget=budget,
+                validate_strategy=strategy,
+                snapshot_backend="pages",
+            )
+        )
+        ctx = ToolContext(
+            options={
+                "output_dir": str(out),
+                "check_c": str(ART / "check.c"),
+                "choose_c": str(ART / "choose.c"),
+                "nodes": nodes,
+                "detsim_config": str(config),
+                "choice_counts": {
+                    "gettimeofday": 3,
+                    "read": 2,
+                    "getrandom": 3,
+                },
+            }
+        )
+        report = tool.run(REPO, ctx)
+        record = {
+            "name": name,
+            "mode": mode,
+            "nodes": nodes,
+            "strategy": strategy,
+            "budget": budget,
+            "elapsed": round(time.time() - started, 2),
+            "status": report.status,
+            "summary": report.summary,
+            "data": report.data,
+            "text": report.text,
+            "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        (out / "report.json").write_text(
+            json.dumps(record, indent=2, default=str), encoding="utf-8"
+        )
+        with RESULTS.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record, default=str) + "\n")
+        log(
+            f"END {name} status={report.status} elapsed={record['elapsed']:.1f}s "
+            f"summary={report.summary}"
+        )
+        validation = (report.data or {}).get("validation") if isinstance(report.data, dict) else None
+        if isinstance(validation, dict) and validation.get("violations"):
+            vfile = HUNT / f"VIOLATION-{name}-{int(time.time())}.json"
+            vfile.write_text(json.dumps(record, indent=2, default=str), encoding="utf-8")
+            log(f"VIOLATION FOUND in {name}: {validation.get('violations')} -> {vfile}")
+        return record
+    except Exception as exc:
+        log(f"ERROR {name}: {type(exc).__name__}: {exc}")
+        log(traceback.format_exc())
+        return {"name": name, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def main():
+    LOG.write_text("", encoding="utf-8")
+    RESULTS.write_text("", encoding="utf-8")
+    log(f"HUNT START deadline={datetime.fromtimestamp(DEADLINE, timezone.utc).isoformat()}")
+    plans = [
+        ("fixed-simple-c3-bfs", "simple", 2, "bfs", 2700),
+        ("fixed-prepared-c3-bfs", "prepared", 2, "bfs", 1200),
+        ("fixed-stream-c3-bfs", "stream", 2, "bfs", 1200),
+        ("fixed-returning-c3-bfs", "returning", 2, "bfs", 1200),
+        ("fixed-nulls-c3-bfs", "nulls", 2, "bfs", 1200),
+        ("fixed-multi-c3-bfs", "multi", 3, "bfs", 1200),
+    ]
+    for name, mode, nodes, strategy, budget in plans:
+        if time.time() >= DEADLINE - 45:
+            break
+        run_phase(name, mode, nodes, strategy, budget)
+
+    workloads = [
+        ("simple", 2),
+        ("prepared", 2),
+        ("stream", 2),
+        ("returning", 2),
+        ("nulls", 2),
+        ("multi", 3),
+    ]
+    strategies = ["rand", "dfs", "bfs"]
+    i = 0
+    while time.time() < DEADLINE - 45:
+        mode, nodes = workloads[i % len(workloads)]
+        strategy = strategies[(i // len(workloads)) % len(strategies)]
+        run_phase(f"loop-{i}-{mode}-c3-{strategy}", mode, nodes, strategy, 300)
+        i += 1
+    log(f"HUNT DONE after {i} loop phases")
+    (HUNT / "DONE.json").write_text(
+        json.dumps({"done": True, "loop_phases": i, "timestamp": datetime.now(timezone.utc).isoformat()}, indent=2)
+    )
+
+if __name__ == "__main__":
+    main()
