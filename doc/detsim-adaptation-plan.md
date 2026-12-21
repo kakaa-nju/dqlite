@@ -1,11 +1,13 @@
 # dqlite 的 DetSim 单线程适配方案
 
-状态：方案稿，尚未实现；当前分支只增加本方案，不改动 dqlite 业务代码。
+状态：**第一版已实现并可运行**（2026-12-21）；原方案中“保留真实 Raft core/只替换 raft_io”的部分已被首版 **Raft mock** 取代，后续如要研究共识再恢复真实 Raft core。实现说明见 [`detsim-raft-mock.md`](detsim-raft-mock.md)。
 
 - 基线：`kakaa-nju/dqlite` 的 `main`，提交 `5b3874a54531d47d87527fa1281805e0360b75b7`（2026-12-15），与 `canonical/dqlite` 该提交一致。
 - 适配分支：`detsim/adapt`。
 - 目标：让真实的 dqlite 事务/网关/SQLite 代码运行在 DetSim 的 Linux 用户态、多进程、系统调用级确定性执行环境中。
 - 非目标：证明 Raft 正确性、保留自动角色管理、持久化磁盘格式、多线程数据竞争覆盖、经典 2PC。
+
+**首版已落地（2026-12-21）：** 单线程 `dqlite__run()` runner、`dqlite-detsim-node/client` 静态可执行文件、`src/detsim/detsim_raft_mock.c`（始终单节点 leader、FIFO 延迟 apply/barrier/async_work、libuv timer）和 `DQLITE_DETSIM` 下的 VFS WAL-index 堆内存 shadow/publish/rollback。真实 dqlite wire protocol 已在 NP=2 DetSim 中完成建表、插入和查询，客户端输出 `row 1 hello` / `row 2 world` / `DQLITE_DETSIM_OK`。尚未做快照恢复后继续事务、多客户端、多节点 Raft。
 
 ## 1. 保留什么，替换什么
 
@@ -14,7 +16,7 @@
 - `src/conn.c`、`src/gateway.c`、`src/client/`：TCP 帧、握手、请求分发、prepared statement、行流。
 - `src/leader.c`、`src/query.c`、`src/fsm.c`、`src/vfs.c`：leader 写事务队列、读屏障、SQLite 事务帧提取/复制/应用。`vfs.c` 的 WAL-index 共享页底层需替换为可快照的单线程存储后端，见下文“实施中确认的例外”。
 - 真实 SQLite（静态编入、保留 DWARF）；它是被测状态机，不能用简化 KV 替代。
-- dqlite 自带的 Raft 核心：第一版保持其回调/提交语义，只替换设备与运行时适配层。
+- ~~dqlite 自带的 Raft 核心：第一版保持其回调/提交语义，只替换设备与运行时适配层。~~ **首版改为最简 Raft mock**（`src/detsim/detsim_raft_mock.c`）：保留 `gateway/leader/fsm` 所需的异步 apply/barrier/async_work 回调契约，但不做选举、复制或日志持久化；后续研究共识时可再换回真实 Raft core。
 
 **替换或裁剪**
 
@@ -43,11 +45,11 @@
 以基线源码为准：
 
 1. **libuv 的基础 eventfd**：事件循环本身会调用 `eventfd2`；即使删掉业务线程也还在。**DetSim 已实现 `eventfd`/`eventfd2`**（每 fd 64 位计数器、`EFD_NONBLOCK`/`EFD_CLOEXEC`/`EFD_SEMAPHORE`、poll/select/epoll 就绪、阻塞 pending I/O、快照序列化；见 `tests/eventfd`）。固定 libuv 1.48.0 的 timer 探针和 timer→`uv_async_send`→eventfd 探针已在 NP=1 DetSim 下通过；期间补齐了 libuv 启动时调用的 `uname`（固定虚拟 Linux x86-64 身份，见 `tests/uname`）。
-2. **libuv 的 io_uring 探测**：调研机器上的 libuv 1.48.0 默认调用 `io_uring_setup`。`UV_USE_IO_URING=0` 可关闭，但需要固定到构建/运行配置并验证。
-3. **线程与工作队列**：节点启动线程、SQLite step/query 的 `async_work`、raft 磁盘工作、角色管理、阻塞 connect、DNS 都会创建线程/异步队列。DetSim 的带超时 futex 未建模，所以本方案走严格单线程。
-4. **Linux AIO/eventfd 的 raft 磁盘层**：`io_setup`/`io_submit`/`io_getevents` 以及 raft writer 自己创建的 eventfd 不适合当前 DetSim。直接替换 raft 的设备层比在 DetSim 完整模拟 Linux AIO 便宜。
-5. **地址族**：dqlite 支持 IPv4 和 `@abstract` 抽象 Unix socket；DetSim 当前只支持 `AF_INET` 的 TCP/UDP。因此所有节点和客户端必须配置为显式 IPv4 `host:port`。
-6. **启动线程捕获限制**：DetSim 在启动 prelude 边界只接受单线程状态。必须在任何 pthread 创建前进入可运行的单线程 harness。
+2. **libuv 的 io_uring 探测**：调研机器上的 libuv 1.48.0 默认调用 `io_uring_setup`。首版 node/client 在 `main` 中固定 `UV_USE_IO_URING=0`，并已用完全静态的 libuv 1.48.0 验证；后续应把关闭 io_uring 固定到构建配置而不是只靠运行环境变量。
+3. **线程与工作队列**：首版已绕过：`dqlite-detsim-node` 在主线程运行 `dqlite__run()`，Raft mock 用 libuv idle 队列承载 `apply`/`barrier`/`async_work`，gateway 不再调用 `uv_queue_work`；节点和客户端进程在稳定点都只有一个线程。`role_management` 和 `dqlite_server_*` 刷新线程不启用。
+4. **Linux AIO/eventfd 的 raft 磁盘层**：首版不再编译/使用 `raft_uv` 或 raft writer，完全由 `detsim_raft_mock.c` 的内存状态和 FIFO 队列替换；不需要 Linux AIO。
+5. **地址族**：dqlite 支持 IPv4 和 `@abstract` 抽象 Unix socket；DetSim 当前只支持 `AF_INET` 的 TCP/UDP。因此所有节点和客户端必须配置为显式 IPv4 `host:port`（首版 node/client 和 `transportDefaultConnect` 均只接受数值 IPv4）。
+6. **启动边界与 fd 捕获**：DetSim 在启动 prelude 边界只接受单线程状态；此外 prelude 原生执行的 fd 不会被虚拟 FdManager/SockState 接管。首版静态二进制在进入 main 后、创建任何 fd 之前选择共同的 `mprotect` 边界（`startup_syscalls: [10, 10]`），之后所有 socket/eventfd/epoll 都由 DetSim 模拟。
 
 ## 3. 目标结构
 
@@ -72,6 +74,8 @@
 DetSim 负责在这些 tracee 之间调度、虚拟化 TCP 缓冲区、时间和随机性，并在系统调用边界保存全局状态。节点内部不再有额外的执行线程。
 
 ## 4. 工作包
+
+> **首版实际落地位置（2026-12-21）：** 没有修改 `Makefile.am`；新增独立 `Makefile.detsim`，以 `-DDQLITE_DETSIM` 编译普通 dqlite 源文件，并用 `src/detsim/detsim_raft_mock.c` 替换 `src/raft/*` 与 `src/transport.c`。节点入口 `src/detsim/detsim_node_main.c`，客户端入口 `src/detsim/detsim_client_main.c`，测试脚本 `test/detsim/run.sh`。以下 WP0-WP6 保留为方案/后续路线；与首版实现不同的部分以 [`detsim-raft-mock.md`](detsim-raft-mock.md) 为准。
 
 ### WP0：运行时门槛（优先于改 dqlite）
 

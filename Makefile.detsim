@@ -1,0 +1,93 @@
+# Standalone build for the DetSim single-threaded dqlite adaptation.
+#
+# This build replaces src/raft/* and src/transport.c with
+# src/detsim/detsim_raft_mock.c. It intentionally builds static executables
+# against static libuv and SQLite so they can be loaded by DetSim's snapshot
+# loader without dynamic symbol resolution against host libraries.
+#
+# Override SQLITE_CFLAGS / SQLITE_LIBS / UV_CFLAGS / UV_LIBS as needed.
+
+CC ?= cc
+BUILD ?= build-detsim
+SQLITE_CFLAGS ?= $(shell pkg-config --cflags sqlite3 2>/dev/null)
+SQLITE_LIBDIR ?= $(shell pkg-config --variable=libdir sqlite3 2>/dev/null)
+SQLITE_LIBS ?= $(if $(SQLITE_LIBDIR),$(SQLITE_LIBDIR)/libsqlite3.a) -lm -ldl -lpthread
+UV_CFLAGS ?= $(shell pkg-config --cflags libuv 2>/dev/null)
+UV_LIBDIR ?= $(shell pkg-config --variable=libdir libuv 2>/dev/null)
+UV_LIBS ?= $(if $(UV_LIBDIR),$(UV_LIBDIR)/libuv.a) -lpthread -ldl -lrt
+
+CPPFLAGS += -D_GNU_SOURCE -DDQLITE_DETSIM -DDQLITE_VERSION_BUILD_TAG='"detsim"' \
+            -DRAFT_API= -Iinclude -Isrc -Isrc/detsim \
+            $(SQLITE_CFLAGS) $(UV_CFLAGS)
+CFLAGS ?= -O1 -g3 -gdwarf-4
+CFLAGS += -std=gnu11 -fno-omit-frame-pointer -pthread
+LDFLAGS += -pthread
+# DetSim's loader cannot resolve a dynamically loaded libm against the
+# versioned host glibc it virtualizes, so the default is a fully static link.
+STATIC ?= 1
+ifeq ($(STATIC),1)
+LDFLAGS += -static
+endif
+LDLIBS += $(SQLITE_LIBS) $(UV_LIBS)
+
+COMMON_SRC = \
+  src/bind.c \
+  src/client/protocol.c \
+  src/command.c \
+  src/conn.c \
+  src/db.c \
+  src/dqlite.c \
+  src/error.c \
+  src/format.c \
+  src/fsm.c \
+  src/gateway.c \
+  src/leader.c \
+  src/lib/assert.c \
+  src/lib/addr.c \
+  src/lib/buffer.c \
+  src/lib/sm.c \
+  src/lib/threadpool.c \
+  src/lib/transport.c \
+  src/logger.c \
+  src/message.c \
+  src/metrics.c \
+  src/config.c \
+  src/query.c \
+  src/registry.c \
+  src/request.c \
+  src/response.c \
+  src/roles.c \
+  src/server.c \
+  src/stmt.c \
+  src/tracing.c \
+  src/translate.c \
+  src/tuple.c \
+  src/vfs.c \
+  src/detsim/detsim_raft_mock.c
+
+COMMON_OBJ = $(patsubst %.c,$(BUILD)/%.o,$(COMMON_SRC))
+NODE_OBJ = $(BUILD)/src/detsim/detsim_node_main.o
+CLIENT_OBJ = $(BUILD)/src/detsim/detsim_client_main.o
+NODE = $(BUILD)/dqlite-detsim-node
+CLIENT = $(BUILD)/dqlite-detsim-client
+
+.PHONY: all clean
+all: $(NODE) $(CLIENT)
+
+$(BUILD)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
+
+$(BUILD)/libdqlite-detsim.a: $(COMMON_OBJ)
+	ar rcs $@ $^
+
+$(NODE): $(NODE_OBJ) $(BUILD)/libdqlite-detsim.a
+	$(CC) $(LDFLAGS) -o $@ $(NODE_OBJ) $(BUILD)/libdqlite-detsim.a $(LDLIBS)
+
+$(CLIENT): $(CLIENT_OBJ) $(BUILD)/libdqlite-detsim.a
+	$(CC) $(LDFLAGS) -o $@ $(CLIENT_OBJ) $(BUILD)/libdqlite-detsim.a $(LDLIBS)
+
+clean:
+	rm -rf $(BUILD)
+
+-include $(COMMON_OBJ:.o=.d) $(NODE_OBJ:.o=.d) $(CLIENT_OBJ:.o=.d)

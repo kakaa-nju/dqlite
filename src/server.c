@@ -775,6 +775,17 @@ static void *taskStart(void *arg)
 	return NULL;
 }
 
+/* Run the node's libuv loop on the calling thread.
+ *
+ * This is the DetSim entry point: it intentionally skips dqlite_node_start's
+ * directory lock and pthread_create, while still using the normal taskRun
+ * setup (listener, conn gateway and startup timer). The caller must have
+ * created the node and bound its listening address before calling this. */
+int dqlite__run(struct dqlite_node *d)
+{
+	return taskRun(d);
+}
+
 void dqlite_node_destroy(dqlite_node *d)
 {
 	dqlite__close(d);

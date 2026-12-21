@@ -56,11 +56,11 @@
 
 ### D. 仍未解决且会影响“原样运行 dqlite”的硬阻塞
 
-1. **共享文件映射**：dqlite VFS 的 WAL-index 显式使用 `memfd_create` + `mmap(..., MAP_SHARED, fd, ...)` + `mremap(..., MREMAP_FIXED, ...)` 来做 SQLite 连接的 shadow/publish/rollback。DetSim 当前只捕获/恢复 private mappings（`build_capture_layout` 拒绝非 private 的 VMA），`mmap` 也拒绝 `MAP_SHARED` 文件映射。  
-   - 本次实现了 `memfd_create` 和匿名 `mremap`，但没有让 `MAP_SHARED` 文件 VMA 可快照；因此**还不能只靠这些 syscall 直接运行 dqlite 的 VFS 原代码**。  
-   - 需要 dqlite 适配层把 WAL-index 的共享内存改为 heap/私有映射实现（保留 shadow/publish/rollback 语义），或另行设计 DetSim 对共享映射的捕获与回写语义；这是后续适配的第一优先级，不是本清单遗漏的简单 syscall。
-2. **`mremap` 仅限匿名私有映射**：上述 VFS 对 file/shared 映射的 `mremap` 仍不支持；即使强制以 private 映射，也需要同时维护 file-backed provenance 与共享语义。
-3. **PV 与内存模型限制**：DetSim 的虚拟内存快照只允许私有映射，且不提供 MAP_SHARED 下两个真实连接间的写回一致性；如果 dqlite 的共享索引改为私有/堆结构，这部分一致性改由单线程回调与拷贝逻辑实现，需作为 dqlite 适配验证目标。
+1. **共享文件映射（适配路径已绕过）**：原 dqlite VFS 的 WAL-index 使用 `memfd_create` + `mmap(..., MAP_SHARED, fd, ...)` + `mremap(..., MREMAP_FIXED, ...)` 做 SQLite 连接的 shadow/publish/rollback；DetSim 当前只捕获/恢复 private mappings，`mmap` 也拒绝 `MAP_SHARED` 文件映射。
+   - `DQLITE_DETSIM` 构建的 `src/vfs.c` 已改为堆内存 WAL-index 后端：每数据库一块共享 backing，每连接一块地址稳定的私有 shadow；publish/rollback 用内存拷贝实现，保持 SQLite 缓存的 `xShmMap` 指针不变。首版真实节点已经用该后端在 DetSim 中完成建表、插入和查询。
+   - 正常（非 `DQLITE_DETSIM`）构建仍保留原 `memfd`+`mmap` VFS，因此 DetSim 的 `MAP_SHARED` 文件映射限制仍是普通 dqlite 路径的能力边界，但不是首版适配路径的阻塞。
+2. **`mremap` 仅限匿名私有映射**：上述 VFS 对 file/shared 映射的 `mremap` 仍不支持；适配 VFS 已不再调用 file-backed `mremap`。
+3. **PV 与内存模型限制**：DetSim 的虚拟内存快照只允许私有映射；适配 VFS 的共享索引由单线程内存拷贝维护，不模拟多线程竞争。首版尚未验证快照恢复后继续事务/多客户端场景，这是下一步验证目标。
 4. `dup`/`dup2`、`statx` 的更完整 flags、`fallocate` 高级模式、真正跨进程 `flock` 等待等仍是能力边界；若后续测试触发再扩展。`eventfd2` 已实现，不再是前置阻塞。
 
 ## 3. 验证记录
@@ -70,10 +70,11 @@
 - 运行：NP=1 tracer 下 `fs_ext` 输出 `FSEXT_OK`；`eventfd` 输出 `EVENTFD_OK`；`uname` 输出 `UNAME_OK`，无 `DetSim state/execution error`/assertion。
 - 完整 `tests/run_all.sh` 回归通过（包括 `tests/eventfd`、`tests/uname`；3 dedicated suites + 40 generic cases，0 failures）。
 - libuv 1.48.0 静态最小探针：`uv_loop_init`+timer 输出 `ok` 并以 0 退出；带 `uv_async_t` 的 timer→`uv_async_send`→eventfd 回调探针输出 `UVASYNC_OK`。两者在 NP=1 DetSim 下运行，并关闭 libuv io_uring（`UV_USE_IO_URING=0`）。
-- 尚未在 DetSim 中运行真实 dqlite：`MAP_SHARED` VFS 适配、单线程 libuv runner 及其余 dqlite 适配尚未完成；dynamic 的 2M event 结果也只是 host 测试采样，不是 DetSim 模拟执行结果。
+- **dqlite 首版适配已实际在 DetSim 中运行**：`sut/dqlite/test/detsim/run.sh` 使用 NP=2 DetSim 和两个 tracee（单线程 mock 节点 + 真实 wire protocol 客户端），`startup_syscalls: [10, 10]`（mprotect，进入 main 后创建 fd 前）。客户端完成握手、`OPEN`、`CREATE TABLE`、两条 `INSERT`、`SELECT`，输出 `row 1 hello`、`row 2 world`、`DQLITE_DETSIM_OK` 并以 status 0 退出；无 `DetSim state/execution error`。详见 `doc/detsim-raft-mock.md`。
+- 该运行路径不依赖 `MAP_SHARED` VFS（改用堆 shadow）、Linux AIO、io_uring 或 raft 线程；`UV_USE_IO_URING=0` 在 node/client 入口固定。尚未验证快照恢复后继续事务、多客户端、多节点 Raft；dynamic 的 2M event 结果仍只是 host 测试采样，不是 DetSim 模拟执行结果。
 
 ## 4. 下一步建议
 
-1. 先做 dqlite VFS 的 WAL-index 适配：把 memfd + shared/private mmap + remap 的 shadow/publish/rollback 替换成单线程安全、可被 DetSim 快照的堆内存模型（不改变 SQLite 事务/WAL 语义）。这是将 §D.1 解除的必要工作。
-2. eventfd2 已有环境支持；按适配方案替换启动线程、工作队列和 raft_io，确认不再依赖 Linux AIO/io_uring/共享映射。
-3. 用 dynamic 工具的同一组命令在最终 fixture/runner 上复跑，确认系统调用直方图中只剩已支持项，且无额外线程/AIO/共享 VMA。
+1. 做 DetSim 快照恢复后继续事务的回归（先覆盖单节点已提交读、回滚、断连重试），再验证多客户端串行/交错请求。
+2. 用 dynamic 工具的同一组命令在最终 fixture/runner 上复跑，确认系统调用直方图中只剩已支持项，且无额外线程/AIO/共享 VMA。
+3. 若后续需要多节点共识，再把 `src/detsim/detsim_raft_mock.c` 换回真实 Raft core + 单线程 raft_io/transport；当前首版明确只做单节点 mock。

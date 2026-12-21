@@ -298,11 +298,25 @@ struct vfsShm {
 	 *       shared locks taken.
 	 */
 	int lock[SQLITE_SHM_NLOCK];
+#ifdef DQLITE_DETSIM
+	/* DetSim does not support MAP_SHARED mappings of virtual files. Keep
+	 * WAL-index regions in ordinary heap allocations instead; each region
+	 * is allocated once and never moved, so SQLite's raw pointers remain
+	 * stable when the region table grows. */
+	uint8_t **regions;
+	int n_regions;
+#endif
 };
 
 /* Initialize the shared memory mapping of a database file. */
 static int vfsShmInit(struct vfsShm *s)
 {
+#ifdef DQLITE_DETSIM
+	*s = (struct vfsShm){
+		.fd = -1,
+	};
+	return SQLITE_OK;
+#else
 	int fd = memfd_create("dqlite-shm", MFD_CLOEXEC);
 	if (fd < 0) {
 		return SQLITE_NOMEM;
@@ -311,7 +325,33 @@ static int vfsShmInit(struct vfsShm *s)
 		.fd = fd,
 	};
 	return SQLITE_OK;
+#endif
 }
+
+#ifdef DQLITE_DETSIM
+/* Ensure that the shared region table covers @count regions. */
+static int vfsShmEnsureRegions(struct vfsShm *s, int count)
+{
+	if (count <= s->n_regions) {
+		return SQLITE_OK;
+	}
+	uint8_t **regions = sqlite3_realloc64(
+	    s->regions, sizeof(*regions) * (sqlite3_uint64)count);
+	if (regions == NULL) {
+		return SQLITE_NOMEM;
+	}
+	s->regions = regions;
+	while (s->n_regions < count) {
+		uint8_t *region = sqlite3_malloc64(VFS__WAL_INDEX_REGION_SIZE);
+		if (region == NULL) {
+			return SQLITE_NOMEM;
+		}
+		memset(region, 0, VFS__WAL_INDEX_REGION_SIZE);
+		s->regions[s->n_regions++] = region;
+	}
+	return SQLITE_OK;
+}
+#endif
 
 static int vfsShmLock(struct vfsShm *s, int ofst, int n, bool exclusive)
 {
@@ -361,10 +401,19 @@ static int vfsShmUnlock(struct vfsShm *s, int ofst, int n, bool exclusive)
 /* Release all resources used by a shared memory mapping. */
 static void vfsShmClose(struct vfsShm *s)
 {
+#ifdef DQLITE_DETSIM
+	for (int i = 0; i < s->n_regions; i++) {
+		sqlite3_free(s->regions[i]);
+	}
+	sqlite3_free(s->regions);
+	s->regions = NULL;
+	s->n_regions = 0;
+#else
 	int rv = close(s->fd);
 	if (rv != 0 && errno != EINTR) {
 		tracef("closing shared memory failed: %d", errno);
 	}
+#endif
 }
 
 /* WAL-specific content.
@@ -481,6 +530,10 @@ static void vfsWalClose(struct vfsWal *w)
 }
 
 /* Database-specific content */
+#ifdef DQLITE_DETSIM
+struct vfsMainFile;
+#endif
+
 struct vfsDatabase
 {
 	char *name;         /* Database name. Read only. */
@@ -492,6 +545,10 @@ struct vfsDatabase
 	mtx_t mtx;
 	void **pages;       /* All database. */
 	unsigned n_pages;   /* Number of pages. */
+#ifdef DQLITE_DETSIM
+	/* Open main-file handles with heap-backed WAL-index shadows. */
+	struct vfsMainFile *shm_files;
+#endif
 };
 
 /*
@@ -1250,6 +1307,13 @@ struct vfsMainFile {
 		void **ptr;
 		int len, cap;
 	} mappedShmRegions;
+#ifdef DQLITE_DETSIM
+	/* Each connection keeps stable-address heap shadows of the shared
+	 * WAL-index regions, mirroring SQLite's MAP_PRIVATE/MAP_SHARED COW
+	 * semantics without MAP_SHARED file mappings. */
+	struct vfsMainFile *shm_next;
+	bool shm_linked;
+#endif
 };
 
 static uint32_t vfsDatabaseNumPages(struct vfsDatabase *database, bool use_wal);
@@ -1700,6 +1764,78 @@ static int vfsMainFileShmMap(sqlite3_file *file, /* Handle open on database file
 	const int map_first_region = (region_index / region_per_map_count) * region_per_map_count;
 	const off_t offset = (off_t)(map_first_region * region_size);
 
+#ifdef DQLITE_DETSIM
+	/* The heap-backed DetSim shim keeps one independently allocated
+	 * 32KiB block per WAL-index region. We target the 4KiB x86-64 page
+	 * layout where map_size == region_size. */
+	if (region_per_map_count != 1) {
+		return SQLITE_NOMEM;
+	}
+	mtx_lock(&s->mtx);
+	const off_t min_file_size = offset + (off_t)map_size;
+	if (s->size < min_file_size) {
+		if (!extend) {
+			*out = NULL;
+			mtx_unlock(&s->mtx);
+			return SQLITE_OK;
+		}
+		int rv = vfsShmEnsureRegions(
+		    s, (int)(min_file_size / VFS__WAL_INDEX_REGION_SIZE));
+		if (rv != SQLITE_OK) {
+			mtx_unlock(&s->mtx);
+			return rv;
+		}
+		s->size = min_file_size;
+	}
+	mtx_unlock(&s->mtx);
+
+	while (f->mappedShmRegions.cap < map_first_region + region_per_map_count) {
+		int newCap = 2 * f->mappedShmRegions.cap + 1;
+		void **newPtr = sqlite3_realloc64(
+		    f->mappedShmRegions.ptr,
+		    (sqlite3_uint64)sizeof(*f->mappedShmRegions.ptr) *
+			(sqlite3_uint64)newCap);
+		if (newPtr == NULL) {
+			return SQLITE_NOMEM;
+		}
+		memset(newPtr + f->mappedShmRegions.cap, 0,
+		       sizeof(void *) *
+			   (size_t)(newCap - f->mappedShmRegions.cap));
+		f->mappedShmRegions.cap = newCap;
+		f->mappedShmRegions.ptr = newPtr;
+	}
+
+	int first_new = f->mappedShmRegions.len;
+	for (int i = first_new;
+	     i < map_first_region + region_per_map_count; i++) {
+		dqlite_assert(f->mappedShmRegions.ptr[i] == NULL);
+		/* SQLite caches the pointer returned by xShmMap. Keep each
+		 * connection's shadow at a stable address; publish/rollback
+		 * copy data between this shadow and the shared backing. */
+		uint8_t *shadow = sqlite3_malloc64(VFS__WAL_INDEX_REGION_SIZE);
+		if (shadow == NULL) {
+			for (int j = first_new; j < i; j++) {
+				sqlite3_free(f->mappedShmRegions.ptr[j]);
+				f->mappedShmRegions.ptr[j] = NULL;
+			}
+			return SQLITE_NOMEM;
+		}
+		memcpy(shadow, s->regions[i], VFS__WAL_INDEX_REGION_SIZE);
+		f->mappedShmRegions.ptr[i] = shadow;
+	}
+	f->mappedShmRegions.len = map_first_region + region_per_map_count;
+	for (int i = 0; i < f->mappedShmRegions.len; i++) {
+		dqlite_assert(f->mappedShmRegions.ptr[i] != NULL);
+	}
+	if (!f->shm_linked) {
+		f->shm_next = f->database->shm_files;
+		f->database->shm_files = f;
+		f->shm_linked = true;
+	}
+
+	*out = f->mappedShmRegions.ptr[region_index];
+	return SQLITE_OK;
+#else
 	mtx_lock(&s->mtx);
 	const off_t min_file_size = offset + (off_t)map_size;
 	if (s->size < min_file_size) {
@@ -1755,6 +1891,7 @@ static int vfsMainFileShmMap(sqlite3_file *file, /* Handle open on database file
 
 	*out = f->mappedShmRegions.ptr[region_index];
 	return SQLITE_OK;
+#endif
 }
 
 /* Forges a transaction that will:
@@ -1905,6 +2042,18 @@ static int vfsRedirectShm(struct vfsMainFile *f)
 	 * This effectively shadows the transaction as all other
 	 * connections cannot see the update to the mxFrames field. */
 	int region_per_map = (int)(map_size / VFS__WAL_INDEX_REGION_SIZE);
+#ifdef DQLITE_DETSIM
+	if (region_per_map != 1) {
+		return SQLITE_NOMEM;
+	}
+	for (int i = 0; i < f->mappedShmRegions.len; i++) {
+		/* Refresh this connection's stable shadow from the current
+		 * shared state; SQLite's cached pointer stays unchanged. */
+		memcpy(f->mappedShmRegions.ptr[i], f->database->shm.regions[i],
+		       map_size);
+	}
+	return SQLITE_OK;
+#else
 	for (int regionIndex = 0; regionIndex < f->mappedShmRegions.len;
 	     regionIndex += region_per_map) {
 		void *region = f->mappedShmRegions.ptr[regionIndex];
@@ -1922,6 +2071,7 @@ static int vfsRedirectShm(struct vfsMainFile *f)
 		dqlite_assert(remapped == region);
 	}
 	return SQLITE_OK;
+#endif
 }
 
 /* vfsPublishShm will make the changes made to the shared memory by a write
@@ -1950,6 +2100,27 @@ static int vfsPublishShm(struct vfsMainFile *f)
 	const size_t map_size = vfsGetMapSize();
 	const int region_per_map = (int)(map_size / VFS__WAL_INDEX_REGION_SIZE);
 	PRE((f->mappedShmRegions.len % region_per_map) == 0);
+
+#ifdef DQLITE_DETSIM
+	if (region_per_map != 1) {
+		return SQLITE_NOMEM;
+	}
+	for (int i = 0; i < f->mappedShmRegions.len; i++) {
+		memcpy(f->database->shm.regions[i], f->mappedShmRegions.ptr[i],
+		       map_size);
+	}
+	/* Other connections keep their own stable shadows. Push the newly
+	 * committed WAL-index state into each of them, as MAP_SHARED readers
+	 * would observe it. */
+	for (struct vfsMainFile *other = f->database->shm_files; other != NULL;
+	     other = other->shm_next) {
+		for (int i = 0; i < other->mappedShmRegions.len; i++) {
+			memcpy(other->mappedShmRegions.ptr[i],
+			       f->database->shm.regions[i], map_size);
+		}
+	}
+	return SQLITE_OK;
+#else
 
 	/* Copy the hash map array in all the secondary regions */
 	for (int i = region_per_map; i < f->mappedShmRegions.len;
@@ -2027,6 +2198,7 @@ static int vfsPublishShm(struct vfsMainFile *f)
 	dqlite_assert(remapped == f->mappedShmRegions.ptr[0]);
 
 	return SQLITE_OK;
+#endif
 }
 
 /* vfsRollbackShm will discard the changes made to the shared memory by a write
@@ -2038,6 +2210,16 @@ static int vfsRollbackShm(struct vfsMainFile *f) {
 	const int region_per_map = (int)(map_size / VFS__WAL_INDEX_REGION_SIZE);
 	PRE((f->mappedShmRegions.len % region_per_map) == 0);
 
+#ifdef DQLITE_DETSIM
+	if (region_per_map != 1) {
+		return SQLITE_NOMEM;
+	}
+	for (int i = 0; i < f->mappedShmRegions.len; i++) {
+		memcpy(f->mappedShmRegions.ptr[i], f->database->shm.regions[i],
+		       map_size);
+	}
+	return SQLITE_OK;
+#else
 	for (int i = 0; i < f->mappedShmRegions.len; i += region_per_map) {
 		void *new_region =
 		    mmap(NULL, map_size, PROT_READ | PROT_WRITE, MAP_SHARED,
@@ -2055,6 +2237,7 @@ static int vfsRollbackShm(struct vfsMainFile *f) {
 		dqlite_assert(remapped == f->mappedShmRegions.ptr[i]);
 	}
 	return SQLITE_OK;
+#endif
 }
 
 static int vfsMainFileShmLock(sqlite3_file *file, int ofst, int n, int flags)
@@ -2167,12 +2350,32 @@ static int vfsMainFileShmUnmap(sqlite3_file *file, int delete_flag)
 	const size_t map_size = vfsGetMapSize();
 	const int region_per_map = (int)(map_size / VFS__WAL_INDEX_REGION_SIZE);
 	PRE((f->mappedShmRegions.len % region_per_map) == 0);
+#ifdef DQLITE_DETSIM
+	if (region_per_map != 1) {
+		return SQLITE_NOMEM;
+	}
+	for (int i = 0; i < f->mappedShmRegions.len; i++) {
+		sqlite3_free(f->mappedShmRegions.ptr[i]);
+	}
+	if (f->shm_linked) {
+		struct vfsMainFile **link = &f->database->shm_files;
+		while (*link != NULL && *link != f) {
+			link = &(*link)->shm_next;
+		}
+		if (*link == f) {
+			*link = f->shm_next;
+		}
+		f->shm_next = NULL;
+		f->shm_linked = false;
+	}
+#else
 	for (int i = 0; i < f->mappedShmRegions.len; i += region_per_map) {
 		if (f->mappedShmRegions.ptr[i] != NULL) {
 			int rv = munmap(f->mappedShmRegions.ptr[i], map_size);
 			dqlite_assert(rv == 0);
 		}
 	}
+#endif
 	sqlite3_free(f->mappedShmRegions.ptr);
 	f->mappedShmRegions.ptr = NULL;
 	f->mappedShmRegions.len = 0;
@@ -2853,6 +3056,11 @@ static void vfsInvalidateWalIndexHeader(struct vfsDatabase *d)
 	 * second copy of the WAL index header to see if it is valid. Changing
 	 * the first byte of each of the two copies is enough to make the check
 	 * fail. */
+#ifdef DQLITE_DETSIM
+	dqlite_assert(shm->regions != NULL && shm->n_regions > 0);
+	shm->regions[0][0] = 1;
+	shm->regions[0][VFS__WAL_INDEX_HEADER_SIZE] = 0;
+#else
 	uint8_t buffer[1] = { 1 };
 	ssize_t rv = pwrite(shm->fd, buffer, 1, 0);
 	dqlite_assert(rv == 1);
@@ -2860,6 +3068,7 @@ static void vfsInvalidateWalIndexHeader(struct vfsDatabase *d)
 	buffer[0] = 0;
 	rv = pwrite(shm->fd, buffer, 1, VFS__WAL_INDEX_HEADER_SIZE);
 	dqlite_assert(rv == 1);
+#endif
 }
 
 static int vfsCheckpoint(sqlite3 *conn, struct vfsMainFile *f);

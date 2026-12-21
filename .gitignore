@@ -35,3 +35,4 @@ raft-uv-unit-test
 compile_commands.json
 contrib/build/
 contrib/prefix/
+build-detsim/
