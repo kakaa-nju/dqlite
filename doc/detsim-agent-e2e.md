@@ -101,7 +101,7 @@ python3 src/cli.py <root>/sut/dqlite \
 | `bug-null`（撤销 `ebf81b0`） | 97.3s | 14819 searched / 8499 unique，`exhausted=true`，0 violations | 状态空间在预算内耗尽，该 oracle 根本没有检查 NULL wire 类型，无法自动复现 |
 | `bug-returning`（撤销 `486a415`） | 60.6s | 0 violations，`status=partial`，validation `failed` | 搜索到某条分支时节点触发 dqlite 断言并 `abort()`，DetSim 报 `Unmodeled syscall: syscall 234`（`tgkill`），未到 180 秒就被截断；不是 oracle violation |
 
-即：**加大 timeout 后自动 oracle 仍未复现两个历史 bug**；NULL bug 的 oracle 模型已被穷尽，RETURNING bug 的搜索被节点的断言/`tgkill` 路径阻塞。手工定向工作负载脚本仍保持稳定差分结果（fixed 通过、bug 版本失败）。
+更准确地说：**`ebf81b0`（NULL 类型）没有被生成 oracle 复现**（180 秒内状态空间耗尽且无 violation）；**`486a415`（RETURNING 写）的 BFS 实际复现了该 bug 的致命后果**：`read` EIO 分支关闭连接时，撤销 fix 的节点触发 `vfsMainFileClose` 断言并 `tgkill`。但 DetSim 没有把该 abort 记成 `check.c` 的 violation，而是因 `tgkill` 未建模把搜索标成 `partial/failed` 并中断。手工定向工作负载脚本仍保持稳定差分结果（fixed 通过、bug 版本失败）。
 
 ### `tgkill` 的根因定位
 
