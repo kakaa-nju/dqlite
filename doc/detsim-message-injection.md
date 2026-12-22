@@ -1,111 +1,133 @@
-# DetSim 多 server 消息注入方案（草案）
+# 通过 DetSim syscall / choose 注入多 server 消息故障（方案草案）
 
-目标：在**不实现完整 Raft 正确性**的前提下，让 DetSim 能稳定探索 leader/follower 之间的进程间消息故障，并复用现有 oracle。
+前提：DetSim 是通用执行/故障注入系统，错误注入必须留在 DetSim 的
+syscall/choose/网络模拟层。不得在 dqlite 的 mini-Raft mock 中加入
+`DQLITE_DETSIM_INJECT` 之类的应用层消息调度，也不得依赖 Raft 消息类型来决定故障。
 
-## 1. 注入点放在 mini-Raft transport 边界
+## 1. 先区分两类故障
 
-只包裹 `detsim_raft_mock.c` 的发送/接收路径，不修改 dqlite gateway/leader/fsm/vfs：
+### A. Syscall 结果故障（POSIX 合法，直接可由 ChooseFunc 表达）
 
-```text
-leader raft_apply/raft_barrier
-        │
-        ▼
-mock_send_append() ──► [inject: drop/delay/dup/disconnect] ──► uv_write(TCP)
-                                                             │
-follower mock_handle_append() ◄── uv_read ◄──────────────────┘
-        │
-        ▼
-mock_send_ack() ───► [inject] ──► uv_write(TCP) ──► leader
-```
+DetSim 的 `emu_choose_result()` 允许 `choose_<syscall>` 替换整个 syscall 结果：
+`choose_out.rval`、输出缓冲区（`args/len`）都可以由插件给出。当前已支持
+`read`、`write`、`writev`、`sendto`、`connect`、`accept/accept4`、`close`、
+`epoll_wait`、`gettimeofday/getrandom/clock_gettime` 等 syscall 的 choice
+（见 `DetSim/src/subsys/net/emu.cpp` 的 `emu_syscall_choice_supported`）。
 
-可注入的消息类型：
+可用的通用故障：
 
-- `MSG_APPEND`：leader → follower 的日志/页面帧；
-- `MSG_ACK`：follower → leader 的确认；
-- `MSG_TRANSFER`：leader → 目标 follower 的简化 leadership transfer；
-- 未来可加入 leader heartbeat（当前静态 leader 没有周期心跳）。
+- `read`：`-EIO`、`-ECONNRESET`、`0`(EOF)、短读、`-EAGAIN`、`-EINTR`；
+- `write/writev/sendto`：`-EIO`、`-EPIPE`、`-ECONNRESET`、短写、`-EAGAIN`、`-EINTR`；
+- `connect`：`-ECONNREFUSED`、`-ETIMEDOUT`、`-ENETUNREACH`；
+- `close`：成功/错误；
+- `epoll_wait`：虚拟时间超时/被事件唤醒；
+- `gettimeofday/clock_gettime`：虚拟时间跳变，触发目标内部 timer；
+- `getrandom`：不同随机字节（已经用于启动分支）。
 
-每条逻辑消息分配确定性的元数据：
+这些故障完全通过 `ChoosePoint` + `choose.c` 注入，不修改 dqlite。
 
-```text
-(sender_id, receiver_id, seq, msg_type, raft_index, payload_len)
-```
+### B. 网络模拟层故障（通用地修改 DetSim 的 SockState 行为）
 
-故障策略按这些字段或按 ordinal 绑定，而不是依赖 wall clock/随机数，保证同一 trace 可重放。
-
-## 2. 第一层：配置驱动的确定性故障 profile
-
-先不改 DetSim 内核，在 mini-Raft 中加入单线程、无锁的 `outbox` 和一个 one-shot `uv_timer_t`：
-
-- DROP：不调用 `uv_write`，消息直接丢弃；leader 等待 ACK 或重发时产生 pending request；
-- DELAY：消息进入 `outbox`，记录 `release_at = now + delay_ticks`；由同一个 timer 在到期时按 seq 顺序释放；
-- DUPLICATE：同一 frame 发送两次（receiver 按 index/term 去重）；
-- REORDER：对相邻消息延迟前者，使后者先到达；
-- DISCONNECT：关闭对应 peer 连接（复用现有断连/重连路径），或配合现有 `choose_read` 返回 `-EIO`；
-- 可选：`PARTIAL_WRITE` 只写部分字节后断开，用于验证消息 framing/reconnect。
-
-为了不增加搜索空间，第一版可以只支持环境变量 fault profile：
+DetSim 的 TCP/UDP 数据实际缓存在 `DetSim/src/subsys/net/sockstate.cpp` 的
+`SockState` 中；`do_send`/`do_recv`/`do_sendto`/`do_recvfrom` 是通用网络
+边界。可以在这一层添加通用故障策略，而不是在 dqlite 的 Raft mock 中：
 
 ```text
-DQLITE_DETSIM_INJECT="append:2:drop;ack:1:delay=20;transfer:1:drop"
+DetSim choose/syscall
+        ↓
+SockState 通用队列/链路策略
+        ↓
+guest 看到的 read/write/connect/epoll 行为
 ```
 
-该模式的优点是实现快、可重现、可直接按 profile 跑多组对照实验；缺点是故障组合由外部 profile 枚举，不是 DetSim BFS 自动探索。
+可通用支持的故障：
 
-建议先覆盖路径：
+- 延迟：数据段带 `release_at = virtual_now + delay_ticks`，虚拟时间未到前
+  不进入 peer 的接收队列；
+- 丢包/断连：TCP 连接通过 `-ECONNRESET`/EOF/超时或 `connect` 失败表现；
+- 短写/部分帧：syscall `write` 返回短计数，或底层队列只接受部分字节；
+- UDP 消息 duplication/reorder：在 `do_sendto/do_recvfrom` 的 datagram 队列
+  上可真正做副本/重排（UDP 语义允许）；
+- 连接关闭/重连：由目标进程走通用 `close/connect/read/write` syscall。
 
-1. drop `APPEND`；
-2. drop `ACK`；
-3. delay/reorder `APPEND` 与 `ACK`；
-4. duplicate `APPEND`；
-5. disconnect before/after `uv_write`；
-6. drop `TRANSFER` 或在 transfer 期间 disconnect。
+关键约束：**dqlite 的 Raft 使用 TCP 字节流**，因此“在连接不坏的情况下
+只丢一条 Raft Append / 重复一条 ACK / 交换两条消息顺序”不是通用 TCP
+syscall 语义。TCP 的丢包应表现为重传延迟或连接超时/重置；重复和乱序由
+TCP 层吸收，不应在应用层以字节重复/乱序来模拟。若要在 TCP 上测试
+逻辑消息的重复/乱序，那是应用/代理层故障，不符合 DetSim 通用性约束，
+应排除在当前方案之外。
 
-## 3. 第二层：接入 DetSim choice point，由 BFS 自动枚举故障
+## 2. 如何在 DetSim 中定位 Raft 连接而不依赖 dqlite 类型
 
-在层 1 的 outbox 之上增加可分支的决策接口，让每个发送事件产生 N 个 DetSim choice：
+不读取 Raft frame，也不识别 `MSG_APPEND`/`MSG_ACK`。使用通用选择器：
+
+- `choose_in.node`：tracee/进程编号；
+- `args[0]`：socket fd（DetSim fixed layout 下稳定）；
+- 网络层按 `(src_addr, dst_addr, dst_port)` 匹配（SockState 有 peer 地址）；
+- 或按该 fd 上的 **第 N 次 read/write** / 字节偏移 / 虚拟时间。
+
+例如配置一个通用 `choose.c` profile：
 
 ```text
-send event -> enumerate:
-  0: deliver
-  1: drop
-  2: delay(d)
-  3: duplicate
-  4: disconnect
-  ...
+node=0, fd=14, write ordinal=3 -> -EIO
+node=0, fd=14, read ordinal=2  -> 返回 0 (EOF)
+node=1, fd=12, write ordinal=1 -> 短写 8 字节
 ```
 
-实现方式：
+这些规则只知道文件描述符/进程/序号，不依赖 dqlite 消息格式；同一个插件
+可用于任何使用 TCP 的程序。
 
-- 复用 DetSim 已支持的 `write` choice point：在 `choose.c` 增加 `choose_write()`；对 mini-Raft 的发送调用产生 `deliver/drop/short-write/EIO` 等结果；
-- 或者在 DetSim 增加一个专用的“网络消息注入”choice 回调/伪 syscall，由 `DetSimAgent` 的 `ChoosePoint` 驱动；
-- 对 delay/reorder 使用固定虚拟 tick 集合（例如 0/1/10 ticks），由当前 virtual clock 推进，避免引入真实时间不确定性；
-- `choose.c` 需要能区分目标 fd/节点/消息类型，避免干扰 dqlite client 连接中的普通 `write`；建议给 Raft peer fd 打标签或在节点内使用固定决策 fd，仅对标记 fd 枚举故障。
+## 3. 推荐的两阶段实现
 
-这样 BFS 分支的就是“消息故障语义”，而不是把同一故障通过不同字节内容重复枚举。为控制状态空间，应限制：
+### 阶段 1：syscall choice 故障（最小改动）
 
-- 每个 phase 只打开 1–2 类故障；
-- 对同一消息最多注入一次；
-- delay 上限和 pending outbox 长度有界；
-- 对 client 的 SQL 重试仍使用确定性逻辑，不作为无界循环。
+1. 在 `DetSimAgent` 的 `choose.c` 增加通用 `choose_write`、`choose_writev`、
+   `choose_sendto`、`choose_read`、`choose_connect`、`choose_close` 等 handler；
+2. 故障策略来自通用选择器（node/fd/syscall 序号/参数），不是 dqlite 特定开关；
+3. `ChoosePoint` 打开对应 syscall 的 choices；BFS 枚举不同 syscall 结果；
+4. 先用固定 node/fd 编号观察：
+   - Raft 连接建立/重连；
+   - 部分帧写入后断连；
+   - read EIO/EOF 后 leader/follower 的 pending 请求和重连；
+   - connect refused/timeout 后重试；
+   - 虚拟时间前进触发目标内部 timer。
 
-## 4. 需要的 oracle 补充
+### 阶段 2：SockState 通用链路故障（需要扩展 DetSim，但不依赖目标）
 
-在已有 22 条属性上，消息注入还应验证：
+1. 给 `SockState`/socket 增加通用的链路策略：虚拟时间延迟、丢包/重置、
+   UDP datagram duplication/reorder；
+2. 策略由 DetSim 配置或 choose point 选择，不识别目标应用协议；
+3. TCP 只建模 TCP 一致的故障（延迟、重传失败/超时、连接重置/EOF）；
+4. 对 dqlite 多 server，这会自然表现为：
+   - Append/ACK 延迟；
+   - leader 等待 ack 时的 pending/超时；
+   - 连接断开后重新连接、重发未确认条目；
+   - transfer 期间断连/超时和客户端重连。
 
-- 没有 committed entry 丢失；
-- 客户端成功响应只能发生在多数派提交之后；
-- 同一 index 不会 apply 两次（已有 `duplicate_apply`）；
-- follower 不 apply 未 committed entry（已有 `follower_apply_uncommitted`）；
-- term 回退/同 term 双 leader/append gap/log conflict（已有 `raft_*` witness）；
-- transfer 失败或延迟时，旧 leader 的 pending request 最终以错误结束，客户端可以重新发现并重连；
-- 断连重连后，leader 能补发未确认 entries，follower 的 `last_applied` 不超过 `commit_index`；
-- message drop/delay/duplicate 不应导致 SQLite FSM apply error（已有 `fsm_apply_error`）。
+## 4. 目标侧需要配合的地方
 
-## 5. 估算
+保留目标行为，不把故障注入写进目标：
 
-- 层 1（配置 profile + outbox + drop/delay/dup/disconnect + 基本单测/smoke）：约 1–2 天；
-- 层 2（DetSim choice point + `choose_write`/专用注入 hook + hunt 接入）：约 2–4 天；
-- 故障组合调度、oracle 补强和多 seed/多 profile 验证：约 3–5 天；
+- 为了观察“消息丢失/无 ACK”，目标自身应有 heartbeat/retry/timeout 逻辑；
+- 当前静态 leader 原型没有自动 election；可先用 connection reset/断连或
+  显式 transfer 触发切换；
+- 目标对 `write` 短写、`read` EIO/EOF、连接拒绝的处理必须走真实 dqlite/libuv
+  逻辑，注入层不介入。
 
-总计约 1 周可得到可重复、可由 BFS 枚举的多 server 消息故障实验；不包含真实磁盘/持久化/完整 Raft 正确性。
+## 5. Oracle 预期
+
+现有 22 条 oracle 继续使用；重点是：
+- `fsm_apply_error`、`follower_apply_uncommitted`、`duplicate_apply`；
+- `raft_append_gap`、`raft_term_regression`、`raft_log_conflict`、`raft_leader_conflict`；
+- `failed_exec_txn_write`、`close_shm_lock`、`null_wire_type`、`query_partial_error`；
+- 目标挂起/永远 pending 也应由超时/重连逻辑最终转为错误或完成，而不能无限阻塞。
+
+## 6. 结论
+
+之前的 mini-Raft `outbox`/`DQLITE_DETSIM_INJECT` 方案不采用。新的原则是：
+
+> **故障只通过 DetSim 已有的 syscall choice（以及通用 SockState 网络模拟）
+> 注入；不识别、不修改、不调度 dqlite 的 Raft 消息内容。**
+
+这样保持 DetSim 的通用性，同时可以用同一套机制测试任意 TCP 程序的
+连接断开、短写、EIO/EOF、超时、延迟和重连行为。
