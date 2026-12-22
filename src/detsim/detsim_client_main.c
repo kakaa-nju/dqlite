@@ -24,16 +24,20 @@
 #include <time.h>
 #include <unistd.h>
 
+static bool retry_connect = false;
+
 static int open_db(struct client_proto *client, const char *address)
 {
     int rv = -1;
     /* Multi-server configurations may start a client before the leader's
-     * listener is ready.  Retry a refused connect briefly, as a real client
-     * would; each usleep is a DetSim-scheduled blocking syscall. */
-    for (int attempt = 0; attempt < 200; attempt++) {
+     * listener is ready; they pass --retry so the client behaves like a real
+     * client with a retry loop.  Single-server probes keep fail-fast semantics
+     * so their small state space stays small. */
+    int max_attempts = retry_connect ? 200 : 1;
+    for (int attempt = 0; attempt < max_attempts; attempt++) {
         rv = clientOpen(client, address, 1);
         if (rv == 0) break;
-        if (attempt + 1 < 200) usleep(1000);
+        if (attempt + 1 < max_attempts) usleep(1000);
     }
     if (rv != 0) {
         fprintf(stderr, "clientOpen failed: %d\n", rv);
@@ -753,6 +757,11 @@ int main(int argc, char **argv)
         return 2;
     }
     setenv("UV_USE_IO_URING", "0", 1);
+    for (int i = 3; i < argc; i++) {
+        if (strcmp(argv[i], "--retry") == 0) {
+            retry_connect = true;
+        }
+    }
     const char *mode = argc >= 3 ? argv[2] : "simple";
     struct client_proto client = {
         .connect = transportDefaultConnect,

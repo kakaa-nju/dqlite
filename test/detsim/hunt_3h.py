@@ -64,8 +64,8 @@ def make_config(mode, port, extra_args=None):
         ]
         if mode == "multi_server_simple":
             tracees += [
-                [str(CLIENT), f"127.0.0.1:{port}", "simple"],
-                [str(CLIENT), f"127.0.0.1:{port}", "nulls"],
+                [str(CLIENT), f"127.0.0.1:{port}", "simple", "--retry"],
+                [str(CLIENT), f"127.0.0.1:{port}", "nulls", "--retry"],
             ]
         else:
             if not extra_args or len(extra_args) != 2:
@@ -73,8 +73,8 @@ def make_config(mode, port, extra_args=None):
                     "multi_server_script needs two inline workload arguments"
                 )
             tracees += [
-                [str(CLIENT), f"127.0.0.1:{port}", "multi_script", "A", extra_args[0]],
-                [str(CLIENT), f"127.0.0.1:{port}", "multi_script", "B", extra_args[1]],
+                [str(CLIENT), f"127.0.0.1:{port}", "multi_script", "A", extra_args[0], "--retry"],
+                [str(CLIENT), f"127.0.0.1:{port}", "multi_script", "B", extra_args[1], "--retry"],
             ]
         n = 5
         payload = {
