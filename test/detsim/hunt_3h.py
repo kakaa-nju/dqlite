@@ -16,6 +16,7 @@ from tools.detsim import DetSimTool, DetSimOptions
 from tools.base import ToolContext
 
 DETSIM_ROOT = Path(os.environ.get("DETSIM_ROOT", str(ROOT / "DetSim-agent/DetSim")))
+DETSIM_ROOT_NP3 = Path(os.environ.get("DETSIM_ROOT_NP3", str(DETSIM_ROOT)))
 REPO = ROOT / "sut/dqlite"
 ART = ROOT / "DetSim-agent/output/dqlite-opencode-e2e/artifacts"
 ORACLE_CHECK = Path(
@@ -86,9 +87,10 @@ def run_phase(name, mode, nodes, strategy, budget, depth=None, extra_args=None):
     log(f"START {name} mode={mode} nodes={nodes} strategy={strategy} depth={depth} budget={budget:.0f}s config={config}")
     started = time.time()
     try:
+        detsim_root = DETSIM_ROOT_NP3 if nodes == 3 else DETSIM_ROOT
         tool = DetSimTool(
             DetSimOptions(
-                detsim_root=str(DETSIM_ROOT),
+                detsim_root=str(detsim_root),
                 nodes=nodes,
                 explorer_timeout=180,
                 startup_timeout=180,
@@ -174,7 +176,11 @@ def generate_workload(seed):
     path = wdir / f"seed-{seed}.sql"
     lines = [
         "E CREATE TABLE fuzz (id INTEGER PRIMARY KEY, v INTEGER UNIQUE, "
-        "t TEXT NOT NULL, b BLOB, r REAL, flag BOOLEAN, dt DATETIME)"
+        "t TEXT NOT NULL, b BLOB, r REAL, flag BOOLEAN, dt DATETIME)",
+        "E CREATE TABLE qret (id INTEGER PRIMARY KEY, v INTEGER UNIQUE)",
+        "E INSERT INTO qret VALUES (1,123)",
+        "Y INSERT INTO qret VALUES (2,123) RETURNING v",
+        "Q SELECT COUNT(*) FROM qret",
     ]
     used_ids = set()
     used_v = set()
@@ -235,13 +241,14 @@ def generate_workload(seed):
 def main():
     LOG.write_text("", encoding="utf-8")
     RESULTS.write_text("", encoding="utf-8")
-    log(f"HUNT START deadline={datetime.fromtimestamp(DEADLINE, timezone.utc).isoformat()} DETSIM_ROOT={DETSIM_ROOT} tracer={(DETSIM_ROOT / 'tracer').resolve()}")
+    log(f"HUNT START deadline={datetime.fromtimestamp(DEADLINE, timezone.utc).isoformat()} DETSIM_ROOT={DETSIM_ROOT} NP3={DETSIM_ROOT_NP3} tracer={(DETSIM_ROOT / 'tracer').resolve()}")
     plans = [
         ("fixed-simple-c3-bfs", "simple", 2, "bfs", 2700),
         ("fixed-prepared-c3-bfs", "prepared", 2, "bfs", 1200),
         ("fixed-stream-c3-bfs", "stream", 2, "bfs", 1200),
         ("fixed-returning-c3-bfs", "returning", 2, "bfs", 1200),
         ("fixed-nulls-c3-bfs", "nulls", 2, "bfs", 1200),
+        ("fixed-multi-client-c3-bfs", "multi", 3, "bfs", 1200),
     ]
     start_failures = 0
     for name, mode, nodes, strategy, budget in plans:

@@ -35,6 +35,7 @@
  */
 volatile long detsim_oracle_null_type_error;
 volatile long detsim_oracle_failed_exec_txn_write;
+volatile long detsim_oracle_query_partial_error;
 volatile long detsim_oracle_last_close_lock;
 
 /* The normal build provides this through assert.c when backtraces are

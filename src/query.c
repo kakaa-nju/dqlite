@@ -4,6 +4,7 @@
 
 #ifdef DQLITE_DETSIM
 extern volatile long detsim_oracle_null_type_error;
+extern volatile long detsim_oracle_query_partial_error;
 #endif
 
 /* Return the type code of the i'th column value.
@@ -117,6 +118,9 @@ static int encode_row(sqlite3_stmt *stmt, struct buffer *buffer, int n)
 int query__batch(sqlite3_stmt *stmt, struct buffer *buffer)
 {
 	size_t offset = buffer__offset(buffer);
+#ifdef DQLITE_DETSIM
+	size_t oracle_start = offset;
+#endif
 	int column_count;
 	char *cursor;
 	int rc;
@@ -169,5 +173,13 @@ out:
 		buffer__reset(buffer);
 		buffer__advance(buffer, offset);
 	}
+#ifdef DQLITE_DETSIM
+	/* The fixed path resets the buffer above; a reverted #918 leaves partial
+	 * row bytes after an error and trips this witness. */
+	if (rc != SQLITE_ROW && rc != SQLITE_DONE &&
+	    buffer__offset(buffer) != oracle_start) {
+		detsim_oracle_query_partial_error = 1;
+	}
+#endif
 	return rc;
 }

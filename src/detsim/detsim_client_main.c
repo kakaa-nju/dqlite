@@ -491,7 +491,7 @@ static int script_exec_line(struct client_proto *client, char *line,
             }
             rv = 0; /* expected error response; next request must work */
         }
-    } else if (kind == 'Q') {
+    } else if (kind == 'Q' || kind == 'Y') {
         rv = clientSendQuerySQL(client, sql, NULL, 0, NULL);
         if (rv == 0) {
             bool done = false;
@@ -501,9 +501,23 @@ static int script_exec_line(struct client_proto *client, char *line,
                 clientCloseRows(&rows);
             } while (rv == 0 && !done);
         }
-        if (rv != 0) {
-            report_error("script query", client, rv);
-            return rv;
+        if (kind == 'Q') {
+            if (rv != 0) {
+                report_error("script query", client, rv);
+                return rv;
+            }
+        } else {
+            /* Y is a query expected to fail (e.g. INSERT ... RETURNING on a
+             * UNIQUE conflict); the connection must remain usable. */
+            if (rv == 0) {
+                fprintf(stderr, "script expected query failure: %s\n", sql);
+                return DQLITE_CLIENT_PROTO_ERROR;
+            }
+            if (rv != DQLITE_CLIENT_PROTO_RECEIVED_FAILURE) {
+                report_error("script query failure", client, rv);
+                return rv;
+            }
+            rv = 0;
         }
     } else {
         fprintf(stderr, "script: bad line kind '%c'\n", kind);

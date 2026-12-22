@@ -196,5 +196,13 @@
     "kind": "state",
     "statement": "The last connection closing a database must not hold the WAL write lock.",
     "check_function": "check_close_shm_lock"
+  },
+  {
+    "id": "PROP-14",
+    "name": "query_partial_error",
+    "category": "P1",
+    "kind": "state",
+    "statement": "A failed query must discard partial row bytes and preserve the response header.",
+    "check_function": "check_query_partial_error"
   }
 ]
