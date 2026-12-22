@@ -98,3 +98,18 @@ DetSim-agent 侧同时把 `Unmodeled syscall: syscall 234`（`tgkill`/SIGABRT）
 - 所有节点的 protocol/SQLite witness（NULL wire type、query partial error、WAL out-of-order、failed exec txn write、close SHM lock）。
 
 `hunt_3h.py` 增加 NP=5 多 server 路径：3 个 server tracee + 2 个 `multi_script` client tracee，使用 `/tmp/dqlite-np5-root`（DetSim eb93d08 的 NP=5 构建）并运行 `multi_server_script` BFS。
+
+## 6. 新增多 server 协议/apply 观测（PROP-16..22）
+
+在 3-server mini-Raft 上增加只读 sticky witness：
+
+- `PROP-16 fsm_apply_error`：已提交 entry 的 FSM apply 必须返回 `RAFT_OK`；
+- `PROP-17 follower_apply_uncommitted`：只有 committed entry 才能进入 FSM apply；
+- `PROP-18 raft_append_gap`：follower 不应看到日志 index 空洞；
+- `PROP-19 raft_term_regression`：旧 term 的 Append 必须被忽略；
+- `PROP-20 duplicate_apply`：同一 entry 最多 apply 一次；
+- `PROP-21 raft_log_conflict`：重复 index 的 term/kind/payload 必须一致；
+- `PROP-22 raft_leader_conflict`：同一 term 不应出现两个 leader id。
+
+`oracle_check.c` 在 `NP >= 4` 时对 0..2 三个 server 全部检查这 22 条属性；单 server NP=2/3 沿用单节点路径。
+当前审计结果：`22 properties, 0 failure(s), 0 warning(s)`。

@@ -399,6 +399,70 @@ extern "C" {
     return 0;
   }
 
+
+  int check_fsm_apply_error() {
+    for (int p = 0; p < server_count(); p++) {
+      bool ok = false;
+      long value = eval<long>("detsim_oracle_fsm_apply_error", p, &ok);
+      if (ok && value != 0) return bad("fsm_apply_error");
+    }
+    return 0;
+  }
+
+  int check_follower_apply_uncommitted() {
+    for (int p = 0; p < server_count(); p++) {
+      bool ok = false;
+      long value = eval<long>("detsim_oracle_follower_apply_uncommitted", p, &ok);
+      if (ok && value != 0) return bad("follower_apply_uncommitted");
+    }
+    return 0;
+  }
+
+  int check_raft_append_gap() {
+    for (int p = 0; p < server_count(); p++) {
+      bool ok = false;
+      long value = eval<long>("detsim_oracle_raft_append_gap", p, &ok);
+      if (ok && value != 0) return bad("raft_append_gap");
+    }
+    return 0;
+  }
+
+  int check_raft_term_regression() {
+    for (int p = 0; p < server_count(); p++) {
+      bool ok = false;
+      long value = eval<long>("detsim_oracle_raft_term_regression", p, &ok);
+      if (ok && value != 0) return bad("raft_term_regression");
+    }
+    return 0;
+  }
+
+  int check_duplicate_apply() {
+    for (int p = 0; p < server_count(); p++) {
+      bool ok = false;
+      long value = eval<long>("detsim_oracle_duplicate_apply", p, &ok);
+      if (ok && value != 0) return bad("duplicate_apply");
+    }
+    return 0;
+  }
+
+  int check_raft_log_conflict() {
+    for (int p = 0; p < server_count(); p++) {
+      bool ok = false;
+      long value = eval<long>("detsim_oracle_raft_log_conflict", p, &ok);
+      if (ok && value != 0) return bad("raft_log_conflict");
+    }
+    return 0;
+  }
+
+  int check_raft_leader_conflict() {
+    for (int p = 0; p < server_count(); p++) {
+      bool ok = false;
+      long value = eval<long>("detsim_oracle_raft_leader_conflict", p, &ok);
+      if (ok && value != 0) return bad("raft_leader_conflict");
+    }
+    return 0;
+  }
+
   int check() {
     int result = 0;
     result |= check_raft_index_ordering();
@@ -416,6 +480,13 @@ extern "C" {
     result |= check_wal_out_of_order_write();
     result |= check_failed_exec_txn_write();
     result |= check_close_shm_lock();
+    result |= check_raft_log_conflict();
+    result |= check_duplicate_apply();
+    result |= check_raft_term_regression();
+    result |= check_raft_append_gap();
+    result |= check_follower_apply_uncommitted();
+    result |= check_fsm_apply_error();
+    result |= check_raft_leader_conflict();
     if (result == 0) for (int p = 0; p < server_count(); p++) update_shadow(p);
     return result;
   }

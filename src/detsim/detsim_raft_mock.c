@@ -41,6 +41,13 @@ volatile long detsim_oracle_query_partial_error;
 volatile long detsim_oracle_wal_out_of_order_write;
 volatile long detsim_oracle_last_close_lock;
 volatile long detsim_oracle_raft_applied_entries;
+volatile long detsim_oracle_fsm_apply_error;
+volatile long detsim_oracle_follower_apply_uncommitted;
+volatile long detsim_oracle_raft_append_gap;
+volatile long detsim_oracle_raft_term_regression;
+volatile long detsim_oracle_duplicate_apply;
+volatile long detsim_oracle_raft_log_conflict;
+volatile long detsim_oracle_raft_leader_conflict;
 
 /* The normal build provides this through assert.c when backtraces are
  * enabled. Keep assertions actionable in the standalone DetSim build too. */
@@ -297,6 +304,12 @@ static int mock_process_job(struct mock_job *job)
         case MOCK_JOB_APPLY_LOCAL: {
             struct mock_entry *e = job->entry;
             int status = RAFT_OK;
+            if (!e->committed) {
+                detsim_oracle_follower_apply_uncommitted = 1;
+            }
+            if (e->applied) {
+                detsim_oracle_duplicate_apply = 1;
+            }
             if (!e->is_barrier && r->fsm != NULL && r->fsm->apply != NULL) {
                 struct raft_buffer buf = {0};
                 buf.base = e->data;
@@ -307,6 +320,9 @@ static int mock_process_job(struct mock_job *job)
             }
             /* Keep entry data in the in-memory log so a reconnecting or
              * lagging follower can still be caught up. */
+            if (status != RAFT_OK) {
+                detsim_oracle_fsm_apply_error = 1;
+            }
             e->applied = true;
             detsim_oracle_raft_applied_entries++;
             if (getenv("DQLITE_DETSIM_RAFT_DEBUG") != NULL) {
@@ -829,6 +845,32 @@ static void mock_handle_append(const unsigned char *payload, size_t plen)
     uint32_t n_entries = mock_get_u32(p);
     p += 4;
 
+    if (term < mock.term) {
+        detsim_oracle_raft_term_regression = 1;
+        return;
+    }
+    if (leader_id != 0 && mock.is_leader &&
+        (term > mock.term || leader_id != mock.own_id)) {
+        unsigned short old_state = mock.owner != NULL ? mock.owner->state
+                                                       : RAFT_LEADER;
+        mock.term = term;
+        mock.leader_id = leader_id;
+        mock.is_leader = false;
+        if (mock.owner != NULL) {
+            mock.owner->current_term = term;
+            mock.owner->state = RAFT_FOLLOWER;
+            if (mock.state_cb != NULL && old_state != RAFT_FOLLOWER) {
+                mock.state_cb(mock.owner, old_state, RAFT_FOLLOWER);
+            }
+        }
+        if (mock.last_index > mock.commit_index) {
+            mock_fail_and_truncate(mock.commit_index);
+        }
+    } else if (leader_id != 0 && !mock.is_leader &&
+               term == mock.term && mock.leader_id != 0 &&
+               leader_id != mock.leader_id) {
+        detsim_oracle_raft_leader_conflict = 1;
+    }
     if (term > mock.term) {
         mock.term = term;
         if (mock.owner != NULL) {
@@ -855,6 +897,21 @@ static void mock_handle_append(const unsigned char *payload, size_t plen)
                 break;
             }
             struct mock_entry *existing = mock_find_entry(index);
+            if (existing == NULL && index != mock.last_index + 1) {
+                detsim_oracle_raft_append_gap = 1;
+                p += elen;
+                continue;
+            }
+            if (existing != NULL) {
+                if (existing->term != eterm ||
+                    existing->is_barrier != is_barrier ||
+                    existing->len != elen ||
+                    (elen > 0 &&
+                     (existing->data == NULL ||
+                      memcmp(existing->data, p, elen) != 0))) {
+                    detsim_oracle_raft_log_conflict = 1;
+                }
+            }
             if (existing == NULL && index == mock.last_index + 1) {
                 struct mock_entry *e = raft_calloc(1, sizeof(*e));
                 if (e == NULL) {

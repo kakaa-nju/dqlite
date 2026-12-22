@@ -212,5 +212,61 @@
     "kind": "state",
     "statement": "A WAL frame page write must not arrive before its frame header has been allocated.",
     "check_function": "check_wal_out_of_order_write"
+  },
+  {
+    "id": "PROP-16",
+    "name": "fsm_apply_error",
+    "category": "P1",
+    "kind": "state",
+    "statement": "A committed raft entry applied to the SQLite FSM must return RAFT_OK.",
+    "check_function": "check_fsm_apply_error"
+  },
+  {
+    "id": "PROP-17",
+    "name": "follower_apply_uncommitted",
+    "category": "P1",
+    "kind": "state",
+    "statement": "Only committed log entries may be applied to the SQLite FSM.",
+    "check_function": "check_follower_apply_uncommitted"
+  },
+  {
+    "id": "PROP-18",
+    "name": "raft_append_gap",
+    "category": "P1",
+    "kind": "state",
+    "statement": "A follower must not observe a gap in the replicated log index sequence.",
+    "check_function": "check_raft_append_gap"
+  },
+  {
+    "id": "PROP-19",
+    "name": "raft_term_regression",
+    "category": "P1",
+    "kind": "state",
+    "statement": "A follower must ignore an Append for an older term.",
+    "check_function": "check_raft_term_regression"
+  },
+  {
+    "id": "PROP-20",
+    "name": "duplicate_apply",
+    "category": "P1",
+    "kind": "state",
+    "statement": "A log entry must be applied to the FSM at most once.",
+    "check_function": "check_duplicate_apply"
+  },
+  {
+    "id": "PROP-21",
+    "name": "raft_log_conflict",
+    "category": "P1",
+    "kind": "state",
+    "statement": "A repeated log index must carry the same term, kind and payload.",
+    "check_function": "check_raft_log_conflict"
+  },
+  {
+    "id": "PROP-22",
+    "name": "raft_leader_conflict",
+    "category": "P1",
+    "kind": "state",
+    "statement": "A term must not be associated with two different leaders.",
+    "check_function": "check_raft_leader_conflict"
   }
 ]
