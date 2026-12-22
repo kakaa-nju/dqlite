@@ -38,6 +38,8 @@ oracle 插件通过 DetSim 的 `eval<long>("detsim_oracle_*", 0, &ok)` 读取这
 ## 3. 场景与并发验证
 
 - **NP=3 immutable tracer**：`/tmp/dqlite-np3-root/tracer`（从 commit `eb93d08` 在 `/tmp` 独立构建，SHA-256 `899bb2c12aca142a09244df6126949f7b5515de8e03f9147baf24ea996fdffbf`，权限 0555）。
+  - `hunt_3h.py` 通过 `DETSIM_ROOT_NP3` 为 `Nodes=3` 的 `multi` phase 选择该 root；NP=2 的 script phase 继续使用 `DETSIM_ROOT`。
+  - `fixed-multi-client-c3-bfs` 使用现有 `multi` 模式的两个并发 client 验证 NP=3 路径。
 - `run_cases.sh` 使用不可变 NP=2/NP=3 tracer 全部通过：
   - `prepared`
   - `stream`（batches=3 rows=300）
