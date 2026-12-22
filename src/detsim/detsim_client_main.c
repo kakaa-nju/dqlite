@@ -565,6 +565,40 @@ static int script_mode(struct client_proto *client, const char *source)
     return 0;
 }
 
+/* Two clients run different inline scripts against the same table.  A creates
+ * the schema; B waits for it (as in multi_mode) and then both execute their
+ * workloads concurrently, exercising leader serialization and queueing. */
+static int multi_script_mode(struct client_proto *client, const char *role,
+                             const char *source)
+{
+    uint64_t affected = 0;
+    int rv = 0;
+    if (role[0] == 'A') {
+        rv = exec_sql(client,
+                      "CREATE TABLE IF NOT EXISTS mt (id INTEGER PRIMARY KEY, "
+                      "owner TEXT, v INTEGER UNIQUE, t TEXT, flag BOOLEAN, "
+                      "dt DATETIME)",
+                      &affected);
+        if (rv != 0) return rv;
+    } else {
+        int64_t tables = 0;
+        for (int attempt = 0; attempt < 200; attempt++) {
+            rv = query_count_sum(
+                client,
+                "SELECT COUNT(*), 0 FROM sqlite_master WHERE type='table' "
+                "AND name='mt'",
+                &tables, NULL);
+            if (rv != 0) {
+                report_error("multi_script schema wait", client, rv);
+                return rv;
+            }
+            if (tables == 1) break;
+        }
+        if (tables != 1) return DQLITE_CLIENT_PROTO_ERROR;
+    }
+    return script_mode(client, source);
+}
+
 static int snapshot_mode(struct client_proto *client)
 {
     uint64_t affected = 0;
@@ -635,7 +669,7 @@ static int snapshot_mode(struct client_proto *client)
 int main(int argc, char **argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s <address> [simple|prepared|stream|multi A|B|snapshot|nulls|returning|script <file>]\n",
+        fprintf(stderr, "usage: %s <address> [simple|prepared|stream|multi A|B|snapshot|nulls|returning|script <file|inline:...>|multi_script A|B <inline:...>]\n",
                 argv[0]);
         return 2;
     }
@@ -660,10 +694,19 @@ int main(int argc, char **argv)
             rv = returning_mode(&client);
         } else if (strcmp(mode, "script") == 0) {
             if (argc < 4) {
-                fprintf(stderr, "script mode requires a SQL file path\n");
+                fprintf(stderr, "script mode requires a SQL file path or inline:...\n");
                 rv = 2;
             } else {
                 rv = script_mode(&client, argv[3]);
+            }
+        } else if (strcmp(mode, "multi_script") == 0) {
+            if (argc < 5 ||
+                (argv[3][0] != 'A' && argv[3][0] != 'B')) {
+                fprintf(stderr,
+                        "multi_script mode requires role A/B and inline:...\n");
+                rv = 2;
+            } else {
+                rv = multi_script_mode(&client, argv[3], argv[4]);
             }
         } else if (strcmp(mode, "multi") == 0) {
             if (argc < 4 || (argv[3][0] != 'A' && argv[3][0] != 'B')) {

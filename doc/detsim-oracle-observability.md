@@ -13,6 +13,7 @@
 | `detsim_oracle_null_type_error` | `src/query.c::encode_row()` | SQLite 原值为 `SQLITE_NULL`，但按声明类型编码成了非 NULL 类型（`ebf81b0` 的 bug 症状） |
 | `detsim_oracle_failed_exec_txn_write` | `src/leader.c::exec_tick()` 的 `EXEC_DONE` | 失败的 EXEC 结束时连接仍处于 `SQLITE_TXN_WRITE`（`486a415` 的 bug 症状） |
 | `detsim_oracle_query_partial_error` | `src/query.c::query__batch()` | query 出错后 response buffer 仍残留 partial row 字节（`366191c` 的 bug 症状） |
+| `detsim_oracle_wal_out_of_order_write` | `src/vfs.c::vfsWalFileWrite()` | frame page 写入早于 frame header 分配（`5b3874a` 的 out-of-order 模式） |
 | `detsim_oracle_last_close_lock` | `src/vfs.c::vfsMainFileClose()` | 最后一个连接关闭时 WAL write lock (`shm.lock[0]`) 仍非 0 |
 
 oracle 插件通过 DetSim 的 `eval<long>("detsim_oracle_*", 0, &ok)` 读取这些全局变量。
@@ -24,7 +25,8 @@ oracle 插件通过 DetSim 的 `eval<long>("detsim_oracle_*", 0, &ok)` 读取这
 - `PROP-11 null_wire_type`：`check_null_wire_type()`；
 - `PROP-12 failed_exec_write`：`check_failed_exec_txn_write()`；
 - `PROP-13 close_shm_lock`：`check_close_shm_lock()`；
-- `PROP-14 query_partial_error`：`check_query_partial_error()`（query 出错后必须丢弃 partial row 字节并保留 response header，对应 `366191c`）。
+- `PROP-14 query_partial_error`：`check_query_partial_error()`（query 出错后必须丢弃 partial row 字节并保留 response header，对应 `366191c`）；
+- `PROP-15 wal_out_of_order_write`：`check_wal_out_of_order_write()`（frame page 写入不得早于 frame header 分配，对应 `5b3874a` 的 out-of-order 模式）。
 
 属性元数据在 [`oracle_properties.json`](../test/detsim/oracle_properties.json)。用 DetSim-agent 的 `audit` 工具以 `/tmp/dqlite-np2-root` 作为 DetSim root 检查：13 properties，0 failure，0 warning，`check.c` 与 `choose.c` 均编译通过。
 
@@ -34,6 +36,27 @@ oracle 插件通过 DetSim 的 `eval<long>("detsim_oracle_*", 0, &ok)` 读取这
 - `bug-null`（撤销 `ebf81b0` 的 worktree，重新加 witness 并编译）：BFS 约 120 秒内报 `[CHECK FAILED] null_wire_type`，DetSimTool 将其作为 violation 返回。
 - `bug-returning`（撤销 `486a415` 的 worktree，重新加 witness 并编译）：BFS 约 20 秒内报 `[CHECK FAILED] failed_exec_txn_write`，DetSimTool 返回 2 violations（属性失败 + `Stopped for illegal state`），不再只是 unmodeled `tgkill` 中断。
 - `bug-query-returning`（撤销 `366191c` 的 worktree，重新加 witness 并编译；workload 使用新增 `Y INSERT ... RETURNING` 预期失败语句）：BFS 报 `[CHECK FAILED] query_partial_error`，DetSimTool 返回 2 violations。该次验证说明新增观测不局限于前两类 bug。
+- 额外 mutation 样本（均为 `/tmp` 临时 worktree，不在仓库中）：
+  - `5b3874a`（WAL out-of-order）：已加入 `PROP-15` witness；但 35 秒 script BFS 没有触发该模式（正常 SQLite 路径未必产生 out-of-order VFS 写），仍是覆盖缺口；
+  - `df42f76`（VfsAbort on error）：35 秒 script BFS 未发现 violation；该变体的冲突解决后仍可构建，但当前 workload/oracle 尚未捕获。
+  - `b434264`、`c90c3cb` 的 revert 在当前分支存在冲突，未作为本轮有效 mutation 样本。
+
+## 4. 多客户端随机 workload 与 hunt 内场景
+
+- `detsim_client_main.c` 新增 `multi_script A|B <inline:...>`：
+  - A 创建共享表 `mt`；
+  - B 等待 `mt` 存在（与 `multi` 相同的 schema 同步）；
+  - 两个客户端分别执行不同的 inline 随机 SQL（插入/更新/预期主键失败/查询）。
+- `hunt_3h.py`：
+  - 循环交替运行 NP=2 `script` 随机 workload 与 NP=3 `multi_script` 并发 workload；
+  - 启动时先运行 `run_scenarios()`：
+    - 调用 `run_cases.sh` 验证 prepared/stream/multi/snapshot；
+    - 用 `DetSimExplorer` 验证 12-step warm-start prefix 的 `reset` + `batch` 重放，比较 state hash；
+    - 场景结果写入 `HUNT/scenarios/SCENARIOS.json` 与 `run_cases.log`；场景失败则中止 hunt。
+- 已单独验证：
+  - host 上 `multi_script` 两个客户端都返回 `SCRIPT_OK`；
+  - DetSim NP=3 的 `multi_script` 12 秒 smoke 可启动；
+  - `run_scenarios()` 返回 True（snapshot 与 warmstart 均通过）。
 
 ## 3. 场景与并发验证
 

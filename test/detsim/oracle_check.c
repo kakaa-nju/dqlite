@@ -338,6 +338,14 @@ extern "C" {
     return 0;
   }
 
+  int check_wal_out_of_order_write() {
+    bool ok = false;
+    long value = eval<long>("detsim_oracle_wal_out_of_order_write", 0, &ok);
+    if (!ok) return 0;
+    if (value != 0) return bad("wal_out_of_order_write");
+    return 0;
+  }
+
   int check_failed_exec_txn_write() {
     bool ok = false;
     long value = eval<long>("detsim_oracle_failed_exec_txn_write", 0, &ok);
@@ -368,6 +376,7 @@ extern "C" {
     result |= check_mock_job_queue_consistency();
     result |= check_null_wire_type();
     result |= check_query_partial_error();
+    result |= check_wal_out_of_order_write();
     result |= check_failed_exec_txn_write();
     result |= check_close_shm_lock();
     if (result == 0) update_shadow();

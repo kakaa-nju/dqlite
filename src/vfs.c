@@ -23,6 +23,10 @@
 
 #include "../include/dqlite.h"
 
+#ifdef DQLITE_DETSIM
+extern volatile long detsim_oracle_wal_out_of_order_write;
+#endif
+
 #include "format.h"
 #include "lib/assert.h"
 #include "lib/byte.h"
@@ -1181,6 +1185,27 @@ static int vfsWalFileWrite(sqlite3_file* file, const void* buf, int amount, sqli
 	page_size = vfsWalGetPageSize(&f->database->wal);
 	dqlite_assert(page_size > 0);
 
+#ifdef DQLITE_DETSIM
+	/* #932 allows a frame page to arrive before its header and supports
+	 * multi-frame writes.  A page write whose frame has not been allocated
+	 * yet is the historical out-of-order pattern; record it before the old
+	 * code's assertions can fire. */
+	{
+		unsigned oracle_frame_size = formatWalCalcFrameSize(page_size);
+		unsigned oracle_frame_offset = (unsigned)(
+		    (offset - VFS__WAL_HEADER_SIZE) % oracle_frame_size);
+		unsigned oracle_index =
+		    (unsigned)formatWalCalcFrameIndex((int)page_size, offset);
+		if (oracle_frame_offset == FORMAT__WAL_FRAME_HDR_SIZE) {
+			unsigned oracle_tx_index =
+			    oracle_index - f->database->wal.n_frames;
+			if (oracle_tx_index > f->database->wal.n_tx) {
+				detsim_oracle_wal_out_of_order_write = 1;
+			}
+		}
+	}
+#endif
+
 	/* Committed frames cannot be overwritten. */
 	unsigned first_index =
 	    (unsigned)formatWalCalcFrameIndex((int)page_size, offset);
@@ -1320,6 +1345,7 @@ static uint32_t vfsDatabaseNumPages(struct vfsDatabase *database, bool use_wal);
 
 #ifdef DQLITE_DETSIM
 extern volatile long detsim_oracle_last_close_lock;
+extern volatile long detsim_oracle_wal_out_of_order_write;
 #endif
 
 static int vfsMainFileClose(sqlite3_file *file)
