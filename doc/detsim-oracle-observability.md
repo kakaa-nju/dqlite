@@ -88,3 +88,13 @@ DetSim-agent 侧同时把 `Unmodeled syscall: syscall 234`（`tgkill`/SIGABRT）
 - 支持 `DQLITE_ORACLE_CHECK` / `DQLITE_ORACLE_CHOOSE` 指向 oracle 插件。
 
 此前第二轮数据：固定 5 个 workload 的 BFS 共约 2.8 分钟全部耗尽，随后 2.87 小时都花在 `rand/dfs` 上且没有新增有效覆盖；新调度把剩余预算转给不同的 SQL workload。
+
+## 5. 多 server oracle（3 节点原型）
+
+`oracle_check.c` 在 `NP >= 4` 时把 tracee 0..2 视为 3 个 server（其余为 client），对所有 server 检查：
+- 每节点 Raft index ordering、term/commit/last_applied 单调性；
+- registry/db/active_leader/mock job queue 不变量；
+- 3 节点 `config_n == 3` 且恰好一个 leader；
+- 所有节点的 protocol/SQLite witness（NULL wire type、query partial error、WAL out-of-order、failed exec txn write、close SHM lock）。
+
+`hunt_3h.py` 增加 NP=5 多 server 路径：3 个 server tracee + 2 个 `multi_script` client tracee，使用 `/tmp/dqlite-np5-root`（DetSim eb93d08 的 NP=5 构建）并运行 `multi_server_script` BFS。

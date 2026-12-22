@@ -18,6 +18,7 @@ from tools.base import ToolContext
 
 DETSIM_ROOT = Path(os.environ.get("DETSIM_ROOT", str(ROOT / "DetSim-agent/DetSim")))
 DETSIM_ROOT_NP3 = Path(os.environ.get("DETSIM_ROOT_NP3", str(DETSIM_ROOT)))
+DETSIM_ROOT_NP5 = Path(os.environ.get("DETSIM_ROOT_NP5", str(DETSIM_ROOT)))
 REPO = ROOT / "sut/dqlite"
 ART = ROOT / "DetSim-agent/output/dqlite-opencode-e2e/artifacts"
 ORACLE_CHECK = Path(
@@ -47,6 +48,49 @@ def log(msg):
 
 def make_config(mode, port, extra_args=None):
     addr = f"127.0.0.1:{port}"
+    if mode in ("multi_server_simple", "multi_server_script"):
+        peers = ",".join(
+            f"{i}@127.0.0.{i}:{port}" for i in range(1, 4)
+        )
+        tracees = [
+            [
+                str(NODE),
+                str(i),
+                f"127.0.0.{i}:{port}",
+                f"/tmp/dqlite-hunt-node-data-{i}",
+                peers,
+            ]
+            for i in range(1, 4)
+        ]
+        if mode == "multi_server_simple":
+            tracees += [
+                [str(CLIENT), f"127.0.0.1:{port}", "simple"],
+                [str(CLIENT), f"127.0.0.1:{port}", "nulls"],
+            ]
+        else:
+            if not extra_args or len(extra_args) != 2:
+                raise ValueError(
+                    "multi_server_script needs two inline workload arguments"
+                )
+            tracees += [
+                [str(CLIENT), f"127.0.0.1:{port}", "multi_script", "A", extra_args[0]],
+                [str(CLIENT), f"127.0.0.1:{port}", "multi_script", "B", extra_args[1]],
+            ]
+        n = 5
+        payload = {
+            "Loglevel": 1,
+            "Nodes": n,
+            "Tracee": tracees,
+            "Addr": [f"127.0.0.{i}" for i in range(1, n + 1)],
+            "WorkingDir": "/tmp",
+            "RuntimeProfile": {
+                "fixed_layout": True,
+                "startup_syscalls": [10] * n,
+            },
+        }
+        path = CONFIGS / f"{mode}.json"
+        path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        return path, n
     tracees = [[str(NODE), "1", addr, "/tmp/dqlite-hunt-node-data"]]
     if mode == "multi":
         tracees += [
@@ -97,7 +141,12 @@ def run_phase(name, mode, nodes, strategy, budget, depth=None, extra_args=None):
     log(f"START {name} mode={mode} nodes={nodes} strategy={strategy} depth={depth} budget={budget:.0f}s config={config}")
     started = time.time()
     try:
-        detsim_root = DETSIM_ROOT_NP3 if nodes == 3 else DETSIM_ROOT
+        if nodes == 5:
+            detsim_root = DETSIM_ROOT_NP5
+        elif nodes == 3:
+            detsim_root = DETSIM_ROOT_NP3
+        else:
+            detsim_root = DETSIM_ROOT
         tool = DetSimTool(
             DetSimOptions(
                 detsim_root=str(detsim_root),
@@ -387,7 +436,7 @@ def generate_multi_workload(seed):
 def main():
     LOG.write_text("", encoding="utf-8")
     RESULTS.write_text("", encoding="utf-8")
-    log(f"HUNT START deadline={datetime.fromtimestamp(DEADLINE, timezone.utc).isoformat()} seed_base={SEED_BASE} DETSIM_ROOT={DETSIM_ROOT} NP3={DETSIM_ROOT_NP3} tracer={(DETSIM_ROOT / 'tracer').resolve()}")
+    log(f"HUNT START deadline={datetime.fromtimestamp(DEADLINE, timezone.utc).isoformat()} seed_base={SEED_BASE} DETSIM_ROOT={DETSIM_ROOT} NP3={DETSIM_ROOT_NP3} NP5={DETSIM_ROOT_NP5} tracer={(DETSIM_ROOT / 'tracer').resolve()}")
     if not run_scenarios():
         log("HUNT ABORTED: snapshot/warm-start scenario validation failed")
         return
@@ -398,6 +447,7 @@ def main():
         ("fixed-returning-c3-bfs", "returning", 2, "bfs", 1200),
         ("fixed-nulls-c3-bfs", "nulls", 2, "bfs", 1200),
         ("fixed-multi-client-c3-bfs", "multi", 3, "bfs", 1200),
+        ("fixed-multi-server-c3-bfs", "multi_server_simple", 5, "bfs", 300),
     ]
     start_failures = 0
     for name, mode, nodes, strategy, budget in plans:
@@ -419,7 +469,7 @@ def main():
     i = 0
     while time.time() < DEADLINE - 45:
         seed = SEED_BASE + i // 2
-        if i % 2 == 0:
+        if i % 3 == 0:
             workload = generate_workload(seed)
             record = run_phase(
                 f"loop-{i}-script-bfs-s{seed}",
@@ -429,12 +479,22 @@ def main():
                 180,
                 extra_args=[workload],
             )
-        else:
+        elif i % 3 == 1:
             workloads = generate_multi_workload(seed)
             record = run_phase(
                 f"loop-{i}-multi-script-bfs-s{seed}",
                 "multi_script",
                 3,
+                "bfs",
+                180,
+                extra_args=workloads,
+            )
+        else:
+            workloads = generate_multi_workload(seed)
+            record = run_phase(
+                f"loop-{i}-multi-server-bfs-s{seed}",
+                "multi_server_script",
+                5,
                 "bfs",
                 180,
                 extra_args=workloads,

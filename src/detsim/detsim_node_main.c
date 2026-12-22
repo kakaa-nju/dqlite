@@ -1,16 +1,19 @@
 /*
  * Single-threaded dqlite node entry point for DetSim.
  *
- * Usage: dqlite-detsim-node <id> <address> <data-dir>
+ * Usage: dqlite-detsim-node <id> <address> <data-dir> [peer-list]
  *
  * Unlike dqlite_node_start(), this entry point does not acquire a directory
  * lock and does not create a thread. The ordinary libuv loop runs on the main
- * thread, while the minimal Raft mock supplies leader/apply semantics.
+ * thread, while the minimal Raft implementation supplies leader/apply
+ * semantics.  With a peer list this is a fixed three-server in-memory Raft
+ * cluster (node 1 is the static initial leader).
  */
 
 #include "dqlite.h"
 #include "server.h"
 #include "tracing.h"
+#include "detsim_raft_mock.h"
 
 #include <errno.h>
 #include <stdint.h>
@@ -19,8 +22,9 @@
 
 int main(int argc, char **argv)
 {
-    if (argc != 4) {
-        fprintf(stderr, "usage: %s <id> <address> <data-dir>\n", argv[0]);
+    if (argc != 4 && argc != 5) {
+        fprintf(stderr,
+                "usage: %s <id> <address> <data-dir> [peer-list]\n", argv[0]);
         return 2;
     }
     /* DetSim does not model io_uring. libuv 1.48 probes it by default and
@@ -55,6 +59,10 @@ int main(int argc, char **argv)
         fprintf(stderr, "dqlite_node_set_busy_timeout failed: %d\n", rv);
         dqlite_node_destroy(node);
         return 1;
+    }
+    if (argc == 5) {
+        detsim_raft_set_peers(argv[4]);
+        fprintf(stderr, "dqlite-detsim-node peers: %s\n", argv[4]);
     }
     fprintf(stderr, "dqlite-detsim-node listening on %s (id=%llu)\n",
             dqlite_node_get_bind_address(node), id);

@@ -120,3 +120,55 @@ DETSIM_BUILD=1 test/detsim/run_cases.sh
 4. 此前 DetSim 通用回归仍为 3 dedicated suites + 40 generic cases、0 failures；本轮未修改 DetSim 源码，只扩展了 dqlite 适配和测试。
 
 **尚未验证：** 多节点 Raft；dqlite 自带的 munit 集成测试在 DetSim 中整体运行；并发 DDL/故障/断连重试；更长的行流背压（当前只验证行流分片，未做客户端慢读/发送缓冲背压）；快照恢复后的多客户端同时继续。下一阶段可补这些性质，以及回滚/错误恢复场景。
+
+## 7. 多 server 简化 Raft（固定 3 节点原型，2026-12-22）
+
+状态：**原型已实现**。单节点模式保持原有行为；带 peer list 的节点组成固定 3 节点集群。
+
+### 入口与拓扑
+
+```text
+dqlite-detsim-node <id> <address> <data-dir> <peer-list>
+peer-list: "1@127.0.0.1:PORT,2@127.0.0.2:PORT,3@127.0.0.3:PORT"
+```
+
+- 每个 server 仍是独立 tracee 进程，各自运行一个 dqlite 节点和一个 libuv loop。
+- 每个 server 同时监听：
+  - dqlite client 端口：`<address>`；
+  - Raft RPC 端口：客户端端口 + 1000。
+- 默认 node 1 是初始 leader，node 2/3 是 follower。
+- DetSim 多 server 配置使用 NP=5：3 个 server tracee + 2 个 client tracee；`DETSIM_ROOT_NP5` 指向 NP=5 tracer root。
+
+### 简化 Raft 行为
+
+- 固定成员、静态初始 leader，不做真实选举、term 投票、pre-vote、check-quorum、动态成员变更。
+- 内存 log/term/vote；不做磁盘持久化、snapshot、compaction 或日志恢复。
+- `raft_apply()`/`raft_barrier()` 在 leader 内存 log 追加 entry，并通过真实（DetSim 模拟的）TCP socket 发送类似 AppendEntries 的自定义帧：
+  - 包含 index/term/kind/payload；
+  - leader 向 follower 发送页面帧（`COMMAND_FRAMES` 或 barrier）；
+  - follower 存入内存 log 并 ACK；
+  - leader 收到 follower ack 后按 3 节点多数派（leader + 1 follower）提交；
+  - follower 收到 leader_commit 后按序调用 dqlite FSM `apply_frames()`，更新本地 SQLite/VFS；
+  - leader 本地也通过同一 FSM 路径 apply，再回调 `leader_exec`。
+- 断连/读错误会关闭对应 peer 连接；leader 通过一次性 timer 重连并重发未确认 entry。follower 保留 listener 等待重连。
+- 简化 leader transfer：
+  - client 发送 dqlite `TRANSFER` 请求到当前 leader；
+  - leader 要求目标 follower 已追上当前 commit index，发送 transfer 消息并降为 follower；
+  - 未提交的 pending proposal 回调返回 `RAFT_NOTLEADER`（`leader_exec` 会 `VfsAbort` 本地事务）；
+  - 目标 follower 截断未提交后缀、提升为 leader、递增 term，并连接/通知其他节点；
+  - 旧 leader 上现有客户端连接由 dqlite `state_cb` 标记 leadership lost；客户端可通过 `LEADER` 请求发现新 leader 并重连。
+- 仍保留的局限：
+  - 没有自动 leader 失效检测/election（当前通过显式 `TRANSFER` 触发切换）；
+  - 没有消息延迟/乱序/重复的独立故障注入（当前通过 TCP 连接错误/断连重连覆盖部分网络故障）；
+  - 没有真实持久化、snapshot 传输、动态成员、完整 Raft 安全证明。
+
+### 验证
+
+- `test/detsim/run_multi_server.sh`（宿主机 3 进程 smoke）：通过
+  - 3-server simple 写入/查询并复制；
+  - follower 返回 `NOT_LEADER`；
+  - `transfer 2` 切换 leader、客户端重新发现/连接 node 2、读到提交数据：`FAILOVER_OK leader_id=2`。
+- DetSim NP=5 配置/批处理 smoke 已执行到 `DQLITE_DETSIM_OK`；`hunt_3h.py` 增加了 `multi_server_simple` fixed phase 和 `multi_server_script` 循环 phase。
+- `oracle_check.c` 在 `NP>=4` 时把 `0..2` 视为 server tracees，逐 server 检查状态/witness，并增加 3-server 单 leader/config_n=3 检查（NP=2/3 单服务器路径保持原语义）。
+
+当前 `run_cases.sh` 的 prepared/stream/multi/snapshot 单 server 回归仍全部通过。

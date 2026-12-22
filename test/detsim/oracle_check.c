@@ -70,25 +70,27 @@ static int bad(const char *name) {
   return 1;
 }
 
-static bool read_long_expr(const std::string &expr, long &out) {
+static int server_count() { return NP >= 4 ? 3 : 1; }
+
+static bool read_long_expr(const std::string &expr, long &out, int proc) {
   bool ok = false;
-  long value = eval<long>(expr, 0, &ok);
+  long value = eval<long>(expr, proc, &ok);
   if (!ok) return false;
   out = value;
   return true;
 }
 
-static bool read_u64_expr(const std::string &expr, uint64_t &out) {
+static bool read_u64_expr(const std::string &expr, uint64_t &out, int proc) {
   bool ok = false;
-  uint64_t value = eval<uint64_t>(expr, 0, &ok);
+  uint64_t value = eval<uint64_t>(expr, proc, &ok);
   if (!ok) return false;
   out = value;
   return true;
 }
 
-static bool read_bool_expr(const std::string &expr, bool &out) {
+static bool read_bool_expr(const std::string &expr, bool &out, int proc) {
   bool ok = false;
-  bool value = eval<bool>(expr, 0, &ok);
+  bool value = eval<bool>(expr, proc, &ok);
   if (!ok) return false;
   out = value;
   return true;
@@ -100,34 +102,34 @@ static std::string addr_expr(const char *fmt, uint64_t addr) {
   return std::string(buf);
 }
 
-static bool load_node_view(node_view &v) {
+static bool load_node_view(node_view &v, int proc) {
   v = node_view{};
   uintptr_t mock_sym = get_var_addr("mock");
   if (mock_sym == 0) return false;
   uint64_t m = static_cast<uint64_t>(mock_sym);
   v.mock_addr = m;
 
-  if (!read_bool_expr(addr_expr("((mock_raft_state *)0x%llx)->idle_initialized", m), v.idle_initialized)) return false;
-  if (!read_bool_expr(addr_expr("((mock_raft_state *)0x%llx)->idle_running", m), v.idle_running)) return false;
-  if (!read_bool_expr(addr_expr("((mock_raft_state *)0x%llx)->started", m), v.started)) return false;
-  if (!read_u64_expr(addr_expr("((mock_raft_state *)0x%llx)->jobs_head", m), v.jobs_head)) return false;
-  if (!read_u64_expr(addr_expr("((mock_raft_state *)0x%llx)->jobs_tail", m), v.jobs_tail)) return false;
-  if (!read_u64_expr(addr_expr("((mock_raft_state *)0x%llx)->last_index", m), v.last_index)) return false;
+  if (!read_bool_expr(addr_expr("((mock_raft_state *)0x%llx)->idle_initialized", m), v.idle_initialized, proc)) return false;
+  if (!read_bool_expr(addr_expr("((mock_raft_state *)0x%llx)->idle_running", m), v.idle_running, proc)) return false;
+  if (!read_bool_expr(addr_expr("((mock_raft_state *)0x%llx)->started", m), v.started, proc)) return false;
+  if (!read_u64_expr(addr_expr("((mock_raft_state *)0x%llx)->jobs_head", m), v.jobs_head, proc)) return false;
+  if (!read_u64_expr(addr_expr("((mock_raft_state *)0x%llx)->jobs_tail", m), v.jobs_tail, proc)) return false;
+  if (!read_u64_expr(addr_expr("((mock_raft_state *)0x%llx)->last_index", m), v.last_index, proc)) return false;
 
   uint64_t owner = 0;
-  if (!read_u64_expr(addr_expr("((mock_raft_state *)0x%llx)->owner", m), owner)) return false;
+  if (!read_u64_expr(addr_expr("((mock_raft_state *)0x%llx)->owner", m), owner, proc)) return false;
   if (!plausible_uptr(owner)) return false;
   v.raft_addr = owner;
 
-  if (!read_u64_expr(addr_expr("((raft *)0x%llx)->current_term", owner), v.current_term)) return false;
-  if (!read_u64_expr(addr_expr("((raft *)0x%llx)->commit_index", owner), v.commit_index)) return false;
-  if (!read_u64_expr(addr_expr("((raft *)0x%llx)->last_applied", owner), v.last_applied)) return false;
-  if (!read_u64_expr(addr_expr("((raft *)0x%llx)->last_stored", owner), v.last_stored)) return false;
-  if (!read_long_expr(addr_expr("((raft *)0x%llx)->state", owner), v.raft_state)) return false;
-  if (!read_long_expr(addr_expr("((raft *)0x%llx)->configuration.n", owner), v.config_n)) return false;
+  if (!read_u64_expr(addr_expr("((raft *)0x%llx)->current_term", owner), v.current_term, proc)) return false;
+  if (!read_u64_expr(addr_expr("((raft *)0x%llx)->commit_index", owner), v.commit_index, proc)) return false;
+  if (!read_u64_expr(addr_expr("((raft *)0x%llx)->last_applied", owner), v.last_applied, proc)) return false;
+  if (!read_u64_expr(addr_expr("((raft *)0x%llx)->last_stored", owner), v.last_stored, proc)) return false;
+  if (!read_long_expr(addr_expr("((raft *)0x%llx)->state", owner), v.raft_state, proc)) return false;
+  if (!read_long_expr(addr_expr("((raft *)0x%llx)->configuration.n", owner), v.config_n, proc)) return false;
 
   uint64_t node = 0;
-  if (!read_u64_expr(addr_expr("((raft *)0x%llx)->data", owner), node)) return false;
+  if (!read_u64_expr(addr_expr("((raft *)0x%llx)->data", owner), node, proc)) return false;
   if (!plausible_uptr(node)) return false;
   v.node_addr = node;
 
@@ -135,10 +137,10 @@ static bool load_node_view(node_view &v) {
   if (!plausible_uptr(reg)) return false;
   v.registry_addr = reg;
 
-  if (!read_u64_expr(addr_expr("((registry *)0x%llx)->size", reg), v.registry_size)) return false;
+  if (!read_u64_expr(addr_expr("((registry *)0x%llx)->size", reg), v.registry_size, proc)) return false;
 
   uint64_t first = 0;
-  if (!read_u64_expr(addr_expr("((registry *)0x%llx)->dbs.next", reg), first)) return false;
+  if (!read_u64_expr(addr_expr("((registry *)0x%llx)->dbs.next", reg), first, proc)) return false;
   uint64_t head_addr = reg + REGISTRY_DBS_OFFSET;
   uint64_t cur = first;
   int count = 0;
@@ -150,13 +152,13 @@ static bool load_node_view(node_view &v) {
     if (!plausible_uptr(db_addr)) return false;
     db_view &d = v.dbs[count];
     d.addr = db_addr;
-    if (!read_u64_expr(addr_expr("((db *)0x%llx)->cookie", db_addr), d.cookie)) return false;
-    if (!read_u64_expr(addr_expr("((db *)0x%llx)->read_index", db_addr), d.read_index)) return false;
-    if (!read_u64_expr(addr_expr("((db *)0x%llx)->active_leader", db_addr), d.active_leader)) return false;
-    if (!read_u64_expr(addr_expr("((db *)0x%llx)->pending_queue.next", db_addr), d.pending_next)) return false;
-    if (!read_u64_expr(addr_expr("((db *)0x%llx)->pending_queue.prev", db_addr), d.pending_prev)) return false;
+    if (!read_u64_expr(addr_expr("((db *)0x%llx)->cookie", db_addr), d.cookie, proc)) return false;
+    if (!read_u64_expr(addr_expr("((db *)0x%llx)->read_index", db_addr), d.read_index, proc)) return false;
+    if (!read_u64_expr(addr_expr("((db *)0x%llx)->active_leader", db_addr), d.active_leader, proc)) return false;
+    if (!read_u64_expr(addr_expr("((db *)0x%llx)->pending_queue.next", db_addr), d.pending_next, proc)) return false;
+    if (!read_u64_expr(addr_expr("((db *)0x%llx)->pending_queue.prev", db_addr), d.pending_prev, proc)) return false;
     uint64_t next = 0;
-    if (!read_u64_expr(addr_expr("((db *)0x%llx)->queue.next", db_addr), next)) return false;
+    if (!read_u64_expr(addr_expr("((db *)0x%llx)->queue.next", db_addr), next, proc)) return false;
     count++;
     cur = next;
   }
@@ -164,10 +166,10 @@ static bool load_node_view(node_view &v) {
   return true;
 }
 
-static void update_shadow() {
+static void update_shadow(int proc) {
   node_view v;
-  if (!load_node_view(v)) return;
-  check_shadow_state &s = g_shadow[0];
+  if (!load_node_view(v, proc)) return;
+  check_shadow_state &s = g_shadow[proc];
   long old_term = s.term;
   bool was_valid = s.valid != 0;
   long term = static_cast<long>(v.current_term);
@@ -223,59 +225,72 @@ extern "C" {
   }
 
   int check_raft_index_ordering() {
-    node_view v;
-    if (!load_node_view(v)) return 0;
-    if (!(v.last_applied <= v.commit_index && v.commit_index <= v.last_stored && v.last_stored <= v.last_index))
-      return bad("raft_index_ordering");
+    for (int p = 0; p < server_count(); p++) {
+      node_view v;
+      if (!load_node_view(v, p)) continue;
+      if (!v.started) continue;
+      if (!(v.last_applied <= v.commit_index && v.commit_index <= v.last_stored && v.last_stored <= v.last_index))
+        return bad("raft_index_ordering");
+    }
     return 0;
   }
 
   int check_term_monotonic() {
-    node_view v;
-    if (!load_node_view(v)) return 0;
-    if (!g_shadow[0].valid) return 0;
-    if (v.current_term < static_cast<uint64_t>(g_shadow[0].term)) return bad("term_monotonic");
+    for (int p = 0; p < server_count(); p++) {
+      node_view v;
+      if (!load_node_view(v, p)) continue;
+      if (!g_shadow[p].valid) continue;
+      if (v.current_term < static_cast<uint64_t>(g_shadow[p].term)) return bad("term_monotonic");
+    }
     return 0;
   }
 
   int check_commit_index_monotonic() {
-    node_view v;
-    if (!load_node_view(v)) return 0;
-    if (!g_shadow[0].valid) return 0;
-    if (v.commit_index < static_cast<uint64_t>(g_shadow[0].commit_index)) return bad("commit_index_monotonic");
+    for (int p = 0; p < server_count(); p++) {
+      node_view v;
+      if (!load_node_view(v, p)) continue;
+      if (!g_shadow[p].valid) continue;
+      if (v.commit_index < static_cast<uint64_t>(g_shadow[p].commit_index)) return bad("commit_index_monotonic");
+    }
     return 0;
   }
 
   int check_last_applied_monotonic() {
-    node_view v;
-    if (!load_node_view(v)) return 0;
-    if (!g_shadow[0].valid) return 0;
-    if (v.last_applied < static_cast<uint64_t>(g_shadow[0].last_applied)) return bad("last_applied_monotonic");
+    for (int p = 0; p < server_count(); p++) {
+      node_view v;
+      if (!load_node_view(v, p)) continue;
+      if (!g_shadow[p].valid) continue;
+      if (v.last_applied < static_cast<uint64_t>(g_shadow[p].last_applied)) return bad("last_applied_monotonic");
+    }
     return 0;
   }
 
   int check_read_index_within_log() {
-    node_view v;
-    if (!load_node_view(v)) return 0;
-    if (v.jobs_head != 0 || v.jobs_tail != 0) return 0;
-    for (int i = 0; i < v.n_dbs; i++) {
-      if (v.dbs[i].read_index > v.last_index) return bad("read_index_within_log");
+    for (int p = 0; p < server_count(); p++) {
+      node_view v;
+      if (!load_node_view(v, p)) continue;
+      if (v.jobs_head != 0 || v.jobs_tail != 0) continue;
+      for (int i = 0; i < v.n_dbs; i++) {
+        if (v.dbs[i].read_index > v.last_index) return bad("read_index_within_log");
+      }
     }
     return 0;
   }
 
   int check_read_index_monotonic_in_term() {
-    node_view v;
-    if (!load_node_view(v)) return 0;
-    if (v.jobs_head != 0 || v.jobs_tail != 0) return 0;
-    if (!g_shadow[0].valid) return 0;
-    if (static_cast<long>(v.current_term) != g_shadow[0].term) return 0;
-    for (int i = 0; i < v.n_dbs; i++) {
-      const db_view &d = v.dbs[i];
-      for (int j = 0; j < g_shadow[0].n_dbs; j++) {
-        if (g_shadow[0].db_addr[j] == static_cast<long>(d.addr) && g_shadow[0].db_cookie[j] == static_cast<long>(d.cookie)) {
-          if (static_cast<long>(d.read_index) < g_shadow[0].db_read_index[j]) return bad("read_index_monotonic_in_term");
-          break;
+    for (int p = 0; p < server_count(); p++) {
+      node_view v;
+      if (!load_node_view(v, p)) continue;
+      if (v.jobs_head != 0 || v.jobs_tail != 0) continue;
+      if (!g_shadow[p].valid) continue;
+      if (static_cast<long>(v.current_term) != g_shadow[p].term) continue;
+      for (int i = 0; i < v.n_dbs; i++) {
+        const db_view &d = v.dbs[i];
+        for (int j = 0; j < g_shadow[p].n_dbs; j++) {
+          if (g_shadow[p].db_addr[j] == static_cast<long>(d.addr) && g_shadow[p].db_cookie[j] == static_cast<long>(d.cookie)) {
+            if (static_cast<long>(d.read_index) < g_shadow[p].db_read_index[j]) return bad("read_index_monotonic_in_term");
+            break;
+          }
         }
       }
     }
@@ -283,82 +298,104 @@ extern "C" {
   }
 
   int check_registry_size_matches() {
-    node_view v;
-    if (!load_node_view(v)) return 0;
-    if (v.registry_size != static_cast<uint64_t>(v.n_dbs)) return bad("registry_size_matches");
+    for (int p = 0; p < server_count(); p++) {
+      node_view v;
+      if (!load_node_view(v, p)) continue;
+      if (v.registry_size != static_cast<uint64_t>(v.n_dbs)) return bad("registry_size_matches");
+    }
     return 0;
   }
 
   int check_active_leader_pending_consistency() {
-    node_view v;
-    if (!load_node_view(v)) return 0;
-    for (int i = 0; i < v.n_dbs; i++) {
-      const db_view &d = v.dbs[i];
-      if (d.active_leader == 0) {
-        uint64_t pending_addr = d.addr + DB_PENDING_QUEUE_OFFSET;
-        if (d.pending_next != pending_addr || d.pending_prev != pending_addr) return bad("active_leader_pending_consistency");
-      } else {
-        uint64_t owner_db = 0;
-        if (!read_u64_expr(addr_expr("((leader *)0x%llx)->db", d.active_leader), owner_db)) return 0;
-        if (owner_db != d.addr) return bad("active_leader_pending_consistency");
+    for (int p = 0; p < server_count(); p++) {
+      node_view v;
+      if (!load_node_view(v, p)) continue;
+      for (int i = 0; i < v.n_dbs; i++) {
+        const db_view &d = v.dbs[i];
+        if (d.active_leader == 0) {
+          uint64_t pending_addr = d.addr + DB_PENDING_QUEUE_OFFSET;
+          if (d.pending_next != pending_addr || d.pending_prev != pending_addr) return bad("active_leader_pending_consistency");
+        } else {
+          uint64_t owner_db = 0;
+          if (!read_u64_expr(addr_expr("((leader *)0x%llx)->db", d.active_leader), owner_db, p)) continue;
+          if (owner_db != d.addr) return bad("active_leader_pending_consistency");
+        }
       }
     }
     return 0;
   }
 
   int check_single_node_leader() {
-    node_view v;
-    if (!load_node_view(v)) return 0;
-    if (!v.started) return 0;
-    if (v.raft_state != RAFT_LEADER_STATE || v.config_n != 1) return bad("single_node_leader");
+    int leaders = 0;
+    int started = 0;
+    for (int p = 0; p < server_count(); p++) {
+      node_view v;
+      if (!load_node_view(v, p)) continue;
+      if (!v.started) continue;
+      started++;
+      if (server_count() == 1) {
+        if (v.raft_state != RAFT_LEADER_STATE || v.config_n != 1) return bad("single_node_leader");
+      } else {
+        if (v.config_n != 3) return bad("multi_server_config");
+        if (v.raft_state == RAFT_LEADER_STATE) leaders++;
+      }
+    }
+    if (server_count() > 1 && started > 0 && leaders != 1) return bad("multi_server_single_leader");
     return 0;
   }
 
   int check_mock_job_queue_consistency() {
-    node_view v;
-    if (!load_node_view(v)) return 0;
-    if ((v.jobs_head == 0) != (v.jobs_tail == 0)) return bad("mock_job_queue_consistency");
-    if (v.idle_initialized && v.jobs_head != 0 && !v.idle_running) return bad("mock_job_queue_consistency");
+    for (int p = 0; p < server_count(); p++) {
+      node_view v;
+      if (!load_node_view(v, p)) continue;
+      if ((v.jobs_head == 0) != (v.jobs_tail == 0)) return bad("mock_job_queue_consistency");
+      if (v.idle_initialized && v.jobs_head != 0 && !v.idle_running) return bad("mock_job_queue_consistency");
+    }
     return 0;
   }
 
   int check_null_wire_type() {
-    bool ok = false;
-    long value = eval<long>("detsim_oracle_null_type_error", 0, &ok);
-    if (!ok) return 0;
-    if (value != 0) return bad("null_wire_type");
+    for (int p = 0; p < server_count(); p++) {
+      bool ok = false;
+      long value = eval<long>("detsim_oracle_null_type_error", p, &ok);
+      if (ok && value != 0) return bad("null_wire_type");
+    }
     return 0;
   }
 
   int check_query_partial_error() {
-    bool ok = false;
-    long value = eval<long>("detsim_oracle_query_partial_error", 0, &ok);
-    if (!ok) return 0;
-    if (value != 0) return bad("query_partial_error");
+    for (int p = 0; p < server_count(); p++) {
+      bool ok = false;
+      long value = eval<long>("detsim_oracle_query_partial_error", p, &ok);
+      if (ok && value != 0) return bad("query_partial_error");
+    }
     return 0;
   }
 
   int check_wal_out_of_order_write() {
-    bool ok = false;
-    long value = eval<long>("detsim_oracle_wal_out_of_order_write", 0, &ok);
-    if (!ok) return 0;
-    if (value != 0) return bad("wal_out_of_order_write");
+    for (int p = 0; p < server_count(); p++) {
+      bool ok = false;
+      long value = eval<long>("detsim_oracle_wal_out_of_order_write", p, &ok);
+      if (ok && value != 0) return bad("wal_out_of_order_write");
+    }
     return 0;
   }
 
   int check_failed_exec_txn_write() {
-    bool ok = false;
-    long value = eval<long>("detsim_oracle_failed_exec_txn_write", 0, &ok);
-    if (!ok) return 0;
-    if (value != 0) return bad("failed_exec_txn_write");
+    for (int p = 0; p < server_count(); p++) {
+      bool ok = false;
+      long value = eval<long>("detsim_oracle_failed_exec_txn_write", p, &ok);
+      if (ok && value != 0) return bad("failed_exec_txn_write");
+    }
     return 0;
   }
 
   int check_close_shm_lock() {
-    bool ok = false;
-    long value = eval<long>("detsim_oracle_last_close_lock", 0, &ok);
-    if (!ok) return 0;
-    if (value != 0) return bad("close_shm_lock");
+    for (int p = 0; p < server_count(); p++) {
+      bool ok = false;
+      long value = eval<long>("detsim_oracle_last_close_lock", p, &ok);
+      if (ok && value != 0) return bad("close_shm_lock");
+    }
     return 0;
   }
 
@@ -379,7 +416,7 @@ extern "C" {
     result |= check_wal_out_of_order_write();
     result |= check_failed_exec_txn_write();
     result |= check_close_shm_lock();
-    if (result == 0) update_shadow();
+    if (result == 0) for (int p = 0; p < server_count(); p++) update_shadow(p);
     return result;
   }
 }

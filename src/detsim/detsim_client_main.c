@@ -26,7 +26,15 @@
 
 static int open_db(struct client_proto *client, const char *address)
 {
-    int rv = clientOpen(client, address, 1);
+    int rv = -1;
+    /* Multi-server configurations may start a client before the leader's
+     * listener is ready.  Retry a refused connect briefly, as a real client
+     * would; each usleep is a DetSim-scheduled blocking syscall. */
+    for (int attempt = 0; attempt < 200; attempt++) {
+        rv = clientOpen(client, address, 1);
+        if (rv == 0) break;
+        if (attempt + 1 < 200) usleep(1000);
+    }
     if (rv != 0) {
         fprintf(stderr, "clientOpen failed: %d\n", rv);
         return rv;
@@ -599,6 +607,77 @@ static int multi_script_mode(struct client_proto *client, const char *role,
     return script_mode(client, source);
 }
 
+/* Transfer leadership from the connected leader to target id, discover the
+ * new leader through the old connection, reconnect there and verify that a
+ * committed row survived the handover. */
+static int transfer_mode(struct client_proto *client, uint64_t target_id)
+{
+    uint64_t affected = 0;
+    int rv = exec_sql(client,
+                      "CREATE TABLE IF NOT EXISTS failover_t "
+                      "(id INTEGER PRIMARY KEY, v TEXT)",
+                      &affected);
+    if (rv == 0)
+        rv = exec_sql(client, "INSERT OR REPLACE INTO failover_t VALUES (1, 'old')",
+                      &affected);
+    if (rv != 0) return rv;
+
+    rv = clientSendTransfer(client, target_id, NULL);
+    if (rv == 0) rv = clientRecvEmpty(client, NULL);
+    if (rv != 0) {
+        report_error("transfer", client, rv);
+        return rv;
+    }
+
+    rv = clientSendLeader(client, NULL);
+    uint64_t new_id = 0;
+    char *new_addr = NULL;
+    if (rv == 0) rv = clientRecvServer(client, &new_id, &new_addr, NULL);
+    if (rv != 0 || new_addr == NULL) {
+        fprintf(stderr, "transfer leader discovery failed: rv=%d\n", rv);
+        free(new_addr);
+        return rv != 0 ? rv : DQLITE_CLIENT_PROTO_ERROR;
+    }
+    char addr_copy[128];
+    snprintf(addr_copy, sizeof(addr_copy), "%s", new_addr);
+    free(new_addr);
+
+    clientClose(client);
+    rv = open_db(client, addr_copy);
+    if (rv != 0) return rv;
+    rv = exec_sql(client, "INSERT OR REPLACE INTO failover_t VALUES (2, 'new')",
+                  &affected);
+    if (rv != 0) return rv;
+    rv = clientSendQuerySQL(
+        client, "SELECT id, v FROM failover_t ORDER BY id", NULL, 0, NULL);
+    if (rv != 0) return rv;
+    int64_t seen = 0;
+    bool done = false;
+    do {
+        struct rows rows = {0};
+        rv = clientRecvRows(client, &rows, &done, NULL);
+        if (rv != 0) {
+            clientCloseRows(&rows);
+            return rv;
+        }
+        for (struct row *row = rows.next; row != NULL; row = row->next) {
+            if (row->values[0].type != SQLITE_INTEGER ||
+                row->values[1].type != SQLITE_TEXT) {
+                clientCloseRows(&rows);
+                return DQLITE_CLIENT_PROTO_ERROR;
+            }
+            seen++;
+        }
+        clientCloseRows(&rows);
+    } while (!done);
+    if (seen != 2) {
+        fprintf(stderr, "failover row count mismatch: %" PRId64 "\n", seen);
+        return DQLITE_CLIENT_PROTO_ERROR;
+    }
+    printf("FAILOVER_OK leader_id=%" PRIu64 "\n", new_id);
+    return 0;
+}
+
 static int snapshot_mode(struct client_proto *client)
 {
     uint64_t affected = 0;
@@ -669,7 +748,7 @@ static int snapshot_mode(struct client_proto *client)
 int main(int argc, char **argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s <address> [simple|prepared|stream|multi A|B|snapshot|nulls|returning|script <file|inline:...>|multi_script A|B <inline:...>]\n",
+        fprintf(stderr, "usage: %s <address> [simple|prepared|stream|multi A|B|snapshot|nulls|returning|script <file|inline:...>|multi_script A|B <inline:...>|transfer <id>]\n",
                 argv[0]);
         return 2;
     }
@@ -714,6 +793,13 @@ int main(int argc, char **argv)
                 rv = 2;
             } else {
                 rv = multi_mode(&client, argv[3]);
+            }
+        } else if (strcmp(mode, "transfer") == 0) {
+            if (argc < 4) {
+                fprintf(stderr, "transfer mode requires target server id\n");
+                rv = 2;
+            } else {
+                rv = transfer_mode(&client, strtoull(argv[3], NULL, 10));
             }
         } else if (strcmp(mode, "snapshot") == 0) {
             rv = snapshot_mode(&client);
