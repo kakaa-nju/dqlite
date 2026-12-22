@@ -33,6 +33,7 @@ HUNT.mkdir(parents=True, exist_ok=True)
 CONFIGS = HUNT / "configs"
 CONFIGS.mkdir(exist_ok=True)
 DEADLINE = time.time() + float(os.environ.get("DQLITE_HUNT_SECONDS", str(3 * 3600)))
+SEED_BASE = int(os.environ.get("DQLITE_HUNT_SEED_BASE", str(int(time.time()))))
 NODE = REPO / "build-detsim/dqlite-detsim-node"
 CLIENT = REPO / "build-detsim/dqlite-detsim-client"
 
@@ -386,7 +387,7 @@ def generate_multi_workload(seed):
 def main():
     LOG.write_text("", encoding="utf-8")
     RESULTS.write_text("", encoding="utf-8")
-    log(f"HUNT START deadline={datetime.fromtimestamp(DEADLINE, timezone.utc).isoformat()} DETSIM_ROOT={DETSIM_ROOT} NP3={DETSIM_ROOT_NP3} tracer={(DETSIM_ROOT / 'tracer').resolve()}")
+    log(f"HUNT START deadline={datetime.fromtimestamp(DEADLINE, timezone.utc).isoformat()} seed_base={SEED_BASE} DETSIM_ROOT={DETSIM_ROOT} NP3={DETSIM_ROOT_NP3} tracer={(DETSIM_ROOT / 'tracer').resolve()}")
     if not run_scenarios():
         log("HUNT ABORTED: snapshot/warm-start scenario validation failed")
         return
@@ -417,10 +418,11 @@ def main():
     # each seed gets one BFS pass and contributes a different state graph.
     i = 0
     while time.time() < DEADLINE - 45:
+        seed = SEED_BASE + i // 2
         if i % 2 == 0:
-            workload = generate_workload(i // 2)
+            workload = generate_workload(seed)
             record = run_phase(
-                f"loop-{i}-script-bfs",
+                f"loop-{i}-script-bfs-s{seed}",
                 "script",
                 2,
                 "bfs",
@@ -428,9 +430,9 @@ def main():
                 extra_args=[workload],
             )
         else:
-            workloads = generate_multi_workload(i // 2)
+            workloads = generate_multi_workload(seed)
             record = run_phase(
-                f"loop-{i}-multi-script-bfs",
+                f"loop-{i}-multi-script-bfs-s{seed}",
                 "multi_script",
                 3,
                 "bfs",
