@@ -348,6 +348,29 @@ static int check_monotonic_and_update_shadow(const server_view views[], int ns) 
   return 0;
 }
 
+static int check_persisted_term_sync(const server_view views[], int ns) {
+  static uintptr_t pterm_sym = 0;
+  static bool pterm_tried = false;
+  uintptr_t sym = cached_var("detsim_oracle_persisted_term", pterm_sym, pterm_tried);
+  if (sym == 0) return 0;
+  for (int p = 0; p < ns; p++) {
+    const server_view &v = views[p];
+    if (!v.ok || v.state == RAFT_STATE_UNAVAILABLE) continue;
+    uint64_t disk_term = 0;
+    if (!safe_read_val(ptmc_state.pids[p], static_cast<uint64_t>(sym), disk_term)) continue;
+    if (v.current_term < disk_term) {
+      char msg[160];
+      std::snprintf(msg, sizeof(msg),
+                    "p=%d mem_term=%llu < persisted_term=%llu (state=%u voted_for=%llu)",
+                    p, (unsigned long long)v.current_term,
+                    (unsigned long long)disk_term, (unsigned)v.state,
+                    (unsigned long long)v.voted_for);
+      return bad("persisted_term_desync", msg);
+    }
+  }
+  return 0;
+}
+
 static int check_dqlite_witnesses(int ns) {
   static const char *kWitnesses[] = {
       "detsim_oracle_null_type_error",
@@ -475,6 +498,7 @@ int check(void) {
   rc |= check_index_ordering(views, ns);
   rc |= check_committed_log_agreement(views, ns);
   rc |= check_monotonic_and_update_shadow(views, ns);
+  rc |= check_persisted_term_sync(views, ns);
   rc |= check_dqlite_witnesses(ns);
   rc |= check_db_registry(views, ns);
   return rc;

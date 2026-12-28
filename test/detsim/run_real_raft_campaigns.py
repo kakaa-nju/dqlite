@@ -131,6 +131,46 @@ def build_campaigns(port=9101, election_ms=60, heartbeat_ms=20):
             ],
         },
         {
+            "id": "c1b_set_vote_desync",
+            "np": 4,
+            "tracees": servers() + [
+                [str(CLIENT), f"127.0.0.1:{port}", "durability", "4", "--peers", peers]
+            ],
+            "choose_points": [
+                {"syscall": "clock_gettime", "choose": 3},
+                {"syscall": "gettimeofday", "choose": 3, "callers": ["detsim_io_time"]},
+                {"syscall": "write", "choose": 3, "callers": ["detsim_io_set_vote"]},
+                {"syscall": "fsync", "choose": 2, "callers": ["detsim_io_set_vote"]},
+            ],
+            "fault_budget": 4,
+            "search": {"por": "ample", "macro_step": True},
+            "crash": None,
+            "commands": [
+                ("guided", "guided 200 --max-states 6000 --quiet"),
+                ("pct", "pct 800 2 30 --seed 1101 --quiet"),
+            ],
+        },
+        {
+            "id": "c3b_snapshot_reach",
+            "np": 4,
+            "tracees": servers(["--snapshot-threshold", "3", "--snapshot-trailing", "1"]) + [
+                [str(CLIENT), f"127.0.0.1:{port}", "snap_stress", "6", "--peers", peers]
+            ],
+            "choose_points": [
+                {"syscall": "clock_gettime", "choose": 3},
+                {"syscall": "gettimeofday", "choose": 3, "callers": ["detsim_io_time"]},
+                {"syscall": "write", "choose": 3, "callers": ["detsim_io_snapshot_put"]},
+                {"syscall": "fsync", "choose": 2, "callers": ["detsim_io_snapshot_put"]},
+            ],
+            "fault_budget": 4,
+            "search": {"por": "ample", "macro_step": True},
+            "crash": None,
+            "commands": [
+                ("guided", "guided 200 --max-states 6000 --quiet"),
+                ("pct", "pct 800 2 30 --seed 1301 --quiet"),
+            ],
+        },
+        {
             "id": "c2_crash_restart",
             "np": 4,
             "tracees": servers() + [

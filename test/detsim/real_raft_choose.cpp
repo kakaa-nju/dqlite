@@ -13,6 +13,19 @@
 #include <cstdlib>
 #include <cstring>
 #include <sys/time.h>
+#include <time.h>
+
+static struct timespec ts_add_ms(struct timeval tv, long ms) {
+  long sec = tv.tv_sec;
+  long nsec = tv.tv_usec * 1000L + ms * 1000000L;
+  sec += nsec / 1000000000L;
+  nsec %= 1000000000L;
+  if (nsec < 0) {
+    nsec += 1000000000L;
+    sec -= 1;
+  }
+  return {sec, nsec};
+}
 
 static struct timeval tv_add_ms(struct timeval tv, long ms) {
   long sec = tv.tv_sec;
@@ -45,6 +58,38 @@ choose_out *choose_gettimeofday(int pid, int choice, const choose_in &in) {
   std::memcpy(p, &tv, sizeof(tv));
   out->args[0] = p;
   out->len[0] = static_cast<int>(sizeof(tv));
+  out->rval = 0;
+  return out;
+}
+
+/* 3 tiers for CLOCK_MONOTONIC/CLOCK_REALTIME so libuv uv_timer_t advances
+ * past heartbeat/election timeouts inside DetSim walks without static state. */
+choose_out *choose_clock_gettime(int pid, int choice, const choose_in &in) {
+  (void)pid;
+  if (choice == 0) return nullptr;
+  clockid_t clk = static_cast<clockid_t>(in.args[0]);
+  if (clk != CLOCK_MONOTONIC && clk != CLOCK_REALTIME
+#ifdef CLOCK_MONOTONIC_RAW
+      && clk != CLOCK_MONOTONIC_RAW
+#endif
+#ifdef CLOCK_MONOTONIC_COARSE
+      && clk != CLOCK_MONOTONIC_COARSE
+#endif
+  ) {
+    return nullptr;
+  }
+  if (in.args[1] == 0) return nullptr;
+  long delta_ms = (choice == 1) ? 105L : 350L;
+  struct timespec ts = ts_add_ms(in.gettimeofday_now, delta_ms);
+  choose_out *out = new choose_out();
+  auto *p = static_cast<struct timespec *>(std::malloc(sizeof(ts)));
+  if (p == nullptr) {
+    delete out;
+    return nullptr;
+  }
+  std::memcpy(p, &ts, sizeof(ts));
+  out->args[1] = p;
+  out->len[1] = static_cast<int>(sizeof(ts));
   out->rval = 0;
   return out;
 }
