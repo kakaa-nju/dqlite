@@ -17,6 +17,7 @@
 
 #include <errno.h>
 #include <inttypes.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,7 +25,59 @@
 #include <time.h>
 #include <unistd.h>
 
+/* Sticky observation globals for DetSim oracle inspection. */
+volatile long detsim_client_acked_mask = 0;
+volatile long detsim_client_violation = 0;
+
 static bool retry_connect = false;
+
+#define MAX_CLIENT_PEERS 16
+static char client_peers[MAX_CLIENT_PEERS][128];
+static unsigned n_client_peers = 0;
+static unsigned next_peer_idx = 0;
+
+static void parse_peers_arg(const char *spec)
+{
+    char *copy = strdup(spec);
+    if (copy == NULL) return;
+    char *save = NULL;
+    for (char *tok = strtok_r(copy, ",", &save);
+         tok != NULL && n_client_peers < MAX_CLIENT_PEERS;
+         tok = strtok_r(NULL, ",", &save)) {
+        const char *at = strchr(tok, '@');
+        const char *addr = (at != NULL) ? (at + 1) : tok;
+        if (addr[0] != '\0') {
+            snprintf(client_peers[n_client_peers],
+                     sizeof(client_peers[n_client_peers]), "%s", addr);
+            n_client_peers++;
+        }
+    }
+    free(copy);
+}
+
+static bool is_retryable_leader_error(int rv, const struct client_proto *client)
+{
+    if (rv == DQLITE_CLIENT_PROTO_SHORT || rv == DQLITE_CLIENT_PROTO_ERROR) {
+        return true;
+    }
+    if (rv == DQLITE_CLIENT_PROTO_RECEIVED_FAILURE) {
+        uint64_t code = client->errcode;
+        if (code == SQLITE_IOERR_NOT_LEADER ||
+            code == SQLITE_IOERR_LEADERSHIP_LOST ||
+            code == SQLITE_BUSY ||
+            code == SQLITE_LOCKED ||
+            (code & 0xffu) == SQLITE_IOERR) {
+            return true;
+        }
+        if (client->errmsg != NULL &&
+            (strstr(client->errmsg, "not leader") != NULL ||
+             strstr(client->errmsg, "leadership lost") != NULL ||
+             strstr(client->errmsg, "no leader") != NULL)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 static int open_db(struct client_proto *client, const char *address)
 {
@@ -52,6 +105,64 @@ static int open_db(struct client_proto *client, const char *address)
                 client->errmsg != NULL ? client->errmsg : "");
     }
     return rv;
+}
+
+static int open_leader_db(struct client_proto *client, const char *fallback_addr)
+{
+    if (n_client_peers == 0) {
+        return open_db(client, fallback_addr);
+    }
+    for (int round = 0; round < 200; round++) {
+        for (unsigned k = 0; k < n_client_peers; k++) {
+            const char *addr =
+                client_peers[(next_peer_idx + k) % n_client_peers];
+            clientClose(client);
+            client->connect = transportDefaultConnect;
+            client->connect_arg = NULL;
+            client->fd = -1;
+            int rv = clientOpen(client, addr, 1);
+            if (rv != 0) {
+                continue;
+            }
+            rv = clientSendHandshake(client, NULL);
+            if (rv != 0) {
+                continue;
+            }
+            rv = clientSendLeader(client, NULL);
+            uint64_t lid = 0;
+            char *laddr = NULL;
+            if (rv == 0) {
+                rv = clientRecvServer(client, &lid, &laddr, NULL);
+            }
+            if (rv != 0 || lid == 0 || laddr == NULL || laddr[0] == '\0') {
+                free(laddr);
+                continue;
+            }
+            char target[128];
+            snprintf(target, sizeof(target), "%s", laddr);
+            free(laddr);
+
+            if (strcmp(target, addr) != 0) {
+                clientClose(client);
+                client->connect = transportDefaultConnect;
+                client->connect_arg = NULL;
+                client->fd = -1;
+                rv = clientOpen(client, target, 1);
+                if (rv != 0) continue;
+                rv = clientSendHandshake(client, NULL);
+                if (rv != 0) continue;
+            }
+            rv = clientSendOpen(client, "test", NULL);
+            if (rv == 0) rv = clientRecvDb(client, NULL);
+            if (rv == 0) {
+                next_peer_idx = (next_peer_idx + k + 1) % n_client_peers;
+                return 0;
+            }
+        }
+        usleep(50000);
+    }
+    fprintf(stderr, "open_leader_db: no leader available\n");
+    return DQLITE_CLIENT_PROTO_ERROR;
 }
 
 static void report_error(const char *where, struct client_proto *client, int rv)
@@ -749,17 +860,297 @@ static int snapshot_mode(struct client_proto *client)
     return 0;
 }
 
+static int query_text_by_id(struct client_proto *client,
+                            const char *table,
+                            int64_t id,
+                            bool *found,
+                            char *out,
+                            size_t out_cap)
+{
+    char sql[160];
+    snprintf(sql, sizeof(sql), "SELECT val FROM %s WHERE id = %" PRId64,
+             table, id);
+    *found = false;
+    int rv = clientSendQuerySQL(client, sql, NULL, 0, NULL);
+    if (rv != 0) return rv;
+    bool done = false;
+    do {
+        struct rows rows = {0};
+        rv = clientRecvRows(client, &rows, &done, NULL);
+        if (rv != 0) {
+            clientCloseRows(&rows);
+            return rv;
+        }
+        for (struct row *row = rows.next; row != NULL; row = row->next) {
+            if (row->values[0].type == SQLITE_TEXT &&
+                row->values[0].text != NULL) {
+                snprintf(out, out_cap, "%s", row->values[0].text);
+                *found = true;
+            }
+        }
+        clientCloseRows(&rows);
+    } while (!done);
+    return 0;
+}
+
+static int exec_with_failover(struct client_proto *client,
+                              const char *fallback_addr,
+                              const char *sql,
+                              bool allow_unique_verify,
+                              const char *table,
+                              int64_t verify_id,
+                              const char *verify_val)
+{
+    for (int attempt = 0; attempt < 60; attempt++) {
+        uint64_t affected = 0;
+        int rv = send_sql(client, sql, &affected);
+        if (rv == 0) {
+            return 0;
+        }
+        if (allow_unique_verify &&
+            rv == DQLITE_CLIENT_PROTO_RECEIVED_FAILURE &&
+            (client->errcode & 0xffu) == SQLITE_CONSTRAINT) {
+            bool found = false;
+            char got[128] = {0};
+            int qrv = query_text_by_id(client, table, verify_id, &found,
+                                         got, sizeof(got));
+            if (qrv == 0 && found && strcmp(got, verify_val) == 0) {
+                return 0;
+            }
+            if (qrv != 0 && is_retryable_leader_error(qrv, client)) {
+                usleep(50000);
+                if (open_leader_db(client, fallback_addr) != 0) continue;
+                continue;
+            }
+            report_error("exec_with_failover unique", client, rv);
+            return rv;
+        }
+        if (is_retryable_leader_error(rv, client) && n_client_peers > 0) {
+            fprintf(stderr, "retrying after leader/conn err rv=%d code=%" PRIu64
+                    " (%s)\n", rv, client->errcode,
+                    client->errmsg != NULL ? client->errmsg : "");
+            usleep(50000);
+            if (open_leader_db(client, fallback_addr) != 0) {
+                continue;
+            }
+            continue;
+        }
+        report_error("exec_with_failover", client, rv);
+        return rv;
+    }
+    fprintf(stderr, "exec_with_failover exhausted retries for: %s\n", sql);
+    return DQLITE_CLIENT_PROTO_ERROR;
+}
+
+static int query_text_with_failover(struct client_proto *client,
+                                    const char *fallback_addr,
+                                    const char *table,
+                                    int64_t id,
+                                    bool *found,
+                                    char *out,
+                                    size_t out_cap)
+{
+    for (int attempt = 0; attempt < 60; attempt++) {
+        int rv = query_text_by_id(client, table, id, found, out, out_cap);
+        if (rv == 0) {
+            return 0;
+        }
+        if (is_retryable_leader_error(rv, client) && n_client_peers > 0) {
+            usleep(50000);
+            if (open_leader_db(client, fallback_addr) != 0) {
+                continue;
+            }
+            continue;
+        }
+        report_error("query_text_with_failover", client, rv);
+        return rv;
+    }
+    return DQLITE_CLIENT_PROTO_ERROR;
+}
+
+static int durability_mode(struct client_proto *client,
+                           const char *fallback_addr,
+                           int n_keys)
+{
+    if (n_keys <= 0) n_keys = 4;
+    if (n_keys > 60) n_keys = 60;
+
+    int rv = exec_with_failover(
+        client, fallback_addr,
+        "CREATE TABLE IF NOT EXISTS dur (id INTEGER PRIMARY KEY, val TEXT)",
+        false, NULL, 0, NULL);
+    if (rv != 0) return rv;
+
+    for (int k = 1; k <= n_keys; k++) {
+        char val[64];
+        char sql[160];
+        snprintf(val, sizeof(val), "val-%d", k);
+        snprintf(sql, sizeof(sql),
+                 "INSERT INTO dur (id, val) VALUES (%d, '%s')", k, val);
+        rv = exec_with_failover(client, fallback_addr, sql, true, "dur", k, val);
+        if (rv != 0) {
+            return rv;
+        }
+        detsim_client_acked_mask |= (1L << (k - 1));
+    }
+
+    for (int k = 1; k <= n_keys; k++) {
+        if ((detsim_client_acked_mask & (1L << (k - 1))) == 0) {
+            continue;
+        }
+        char expected[64];
+        char got[128] = {0};
+        bool found = false;
+        snprintf(expected, sizeof(expected), "val-%d", k);
+        rv = query_text_with_failover(client, fallback_addr, "dur", k,
+                                      &found, got, sizeof(got));
+        if (rv != 0) {
+            return rv;
+        }
+        if (!found || strcmp(got, expected) != 0) {
+            fprintf(stderr,
+                    "DURABILITY_VIOLATION key=%d found=%d got='%s' expected='%s'\n",
+                    k, found ? 1 : 0, got, expected);
+            detsim_client_violation = 1;
+            return DQLITE_CLIENT_PROTO_ERROR;
+        }
+    }
+    printf("DURABILITY_OK keys=%d acked_mask=0x%lx\n", n_keys,
+           detsim_client_acked_mask);
+    return 0;
+}
+
+static int tx_conflict_mode(struct client_proto *client,
+                            const char *fallback_addr)
+{
+    int rv = exec_with_failover(
+        client, fallback_addr,
+        "CREATE TABLE IF NOT EXISTS txc (id INTEGER PRIMARY KEY, val TEXT)",
+        false, NULL, 0, NULL);
+    if (rv != 0) return rv;
+
+    /* Committed multi-statement transaction. */
+    rv = exec_with_failover(client, fallback_addr, "BEGIN", false, NULL, 0, NULL);
+    if (rv == 0)
+        rv = exec_with_failover(client, fallback_addr,
+                                "INSERT OR REPLACE INTO txc VALUES (1, 'c1')",
+                                false, NULL, 0, NULL);
+    if (rv == 0)
+        rv = exec_with_failover(client, fallback_addr,
+                                "INSERT OR REPLACE INTO txc VALUES (2, 'c2')",
+                                false, NULL, 0, NULL);
+    if (rv == 0)
+        rv = exec_with_failover(client, fallback_addr,
+                                "UPDATE txc SET val = 'c1u' WHERE id = 1",
+                                false, NULL, 0, NULL);
+    if (rv == 0)
+        rv = exec_with_failover(client, fallback_addr, "COMMIT",
+                                false, NULL, 0, NULL);
+    if (rv != 0) return rv;
+
+    /* Deliberate ROLLBACK transaction. */
+    rv = exec_with_failover(client, fallback_addr, "BEGIN", false, NULL, 0, NULL);
+    if (rv == 0)
+        rv = exec_with_failover(client, fallback_addr,
+                                "INSERT INTO txc VALUES (3, 'rb3')",
+                                false, NULL, 0, NULL);
+    if (rv == 0)
+        rv = exec_with_failover(client, fallback_addr,
+                                "UPDATE txc SET val = 'bad' WHERE id = 2",
+                                false, NULL, 0, NULL);
+    if (rv == 0)
+        rv = exec_with_failover(client, fallback_addr, "ROLLBACK",
+                                false, NULL, 0, NULL);
+    if (rv != 0) return rv;
+
+    bool found = false;
+    char got[128] = {0};
+    rv = query_text_with_failover(client, fallback_addr, "txc", 1, &found,
+                                  got, sizeof(got));
+    if (rv != 0 || !found || strcmp(got, "c1u") != 0) {
+        fprintf(stderr, "TX_CONFLICT_FAIL id=1 found=%d got='%s'\n",
+                found ? 1 : 0, got);
+        detsim_client_violation = 1;
+        return DQLITE_CLIENT_PROTO_ERROR;
+    }
+    rv = query_text_with_failover(client, fallback_addr, "txc", 2, &found,
+                                  got, sizeof(got));
+    if (rv != 0 || !found || strcmp(got, "c2") != 0) {
+        fprintf(stderr, "TX_CONFLICT_FAIL id=2 found=%d got='%s'\n",
+                found ? 1 : 0, got);
+        detsim_client_violation = 1;
+        return DQLITE_CLIENT_PROTO_ERROR;
+    }
+    rv = query_text_with_failover(client, fallback_addr, "txc", 3, &found,
+                                  got, sizeof(got));
+    if (rv != 0 || found) {
+        fprintf(stderr, "TX_CONFLICT_FAIL rolled-back id=3 appeared!\n");
+        detsim_client_violation = 1;
+        return DQLITE_CLIENT_PROTO_ERROR;
+    }
+    puts("TX_CONFLICT_OK");
+    return 0;
+}
+
+static int snap_stress_mode(struct client_proto *client,
+                            const char *fallback_addr,
+                            int n_keys)
+{
+    if (n_keys <= 0) n_keys = 8;
+    int rv = exec_with_failover(
+        client, fallback_addr,
+        "CREATE TABLE IF NOT EXISTS snap_s (id INTEGER PRIMARY KEY, val TEXT)",
+        false, NULL, 0, NULL);
+    if (rv != 0) return rv;
+
+    for (int k = 1; k <= n_keys; k++) {
+        char val[64];
+        char sql[160];
+        snprintf(val, sizeof(val), "snap-%04d", k);
+        snprintf(sql, sizeof(sql),
+                 "INSERT OR REPLACE INTO snap_s (id, val) VALUES (%d, '%s')",
+                 k, val);
+        rv = exec_with_failover(client, fallback_addr, sql, false, NULL, 0, NULL);
+        if (rv != 0) return rv;
+    }
+
+    for (int k = 1; k <= n_keys; k++) {
+        char expected[64];
+        char got[128] = {0};
+        bool found = false;
+        snprintf(expected, sizeof(expected), "snap-%04d", k);
+        rv = query_text_with_failover(client, fallback_addr, "snap_s", k,
+                                      &found, got, sizeof(got));
+        if (rv != 0) return rv;
+        if (!found || strcmp(got, expected) != 0) {
+            fprintf(stderr,
+                    "SNAP_STRESS_FAIL key=%d found=%d got='%s' expected='%s'\n",
+                    k, found ? 1 : 0, got, expected);
+            detsim_client_violation = 1;
+            return DQLITE_CLIENT_PROTO_ERROR;
+        }
+    }
+    printf("SNAP_STRESS_OK keys=%d\n", n_keys);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s <address> [simple|prepared|stream|multi A|B|snapshot|nulls|returning|script <file|inline:...>|multi_script A|B <inline:...>|transfer <id>]\n",
+        fprintf(stderr, "usage: %s <address> [simple|prepared|stream|multi A|B|snapshot|nulls|returning|script <file|inline:...>|multi_script A|B <inline:...>|transfer <id>|durability [N]|tx_conflict|snap_stress [N]] [--retry] [--peers id@host:port,...]\n",
                 argv[0]);
         return 2;
     }
     setenv("UV_USE_IO_URING", "0", 1);
+    signal(SIGPIPE, SIG_IGN);
+    const char *extra_num_arg = NULL;
     for (int i = 3; i < argc; i++) {
         if (strcmp(argv[i], "--retry") == 0) {
             retry_connect = true;
+        } else if (strcmp(argv[i], "--peers") == 0 && i + 1 < argc) {
+            parse_peers_arg(argv[++i]);
+        } else if (i == 3 && argv[i][0] != '-') {
+            extra_num_arg = argv[i];
         }
     }
     const char *mode = argc >= 3 ? argv[2] : "simple";
@@ -768,7 +1159,12 @@ int main(int argc, char **argv)
         .connect_arg = NULL,
         .fd = -1,
     };
-    int rv = open_db(&client, argv[1]);
+    bool leader_aware = (strcmp(mode, "durability") == 0 ||
+                         strcmp(mode, "tx_conflict") == 0 ||
+                         strcmp(mode, "snap_stress") == 0);
+    int rv = (leader_aware && n_client_peers > 0)
+                 ? open_leader_db(&client, argv[1])
+                 : open_db(&client, argv[1]);
     if (rv == 0) {
         if (strcmp(mode, "simple") == 0) {
             rv = simple_mode(&client);
@@ -780,6 +1176,14 @@ int main(int argc, char **argv)
             rv = nulls_mode(&client);
         } else if (strcmp(mode, "returning") == 0) {
             rv = returning_mode(&client);
+        } else if (strcmp(mode, "durability") == 0) {
+            int n = extra_num_arg != NULL ? atoi(extra_num_arg) : 4;
+            rv = durability_mode(&client, argv[1], n);
+        } else if (strcmp(mode, "tx_conflict") == 0) {
+            rv = tx_conflict_mode(&client, argv[1]);
+        } else if (strcmp(mode, "snap_stress") == 0) {
+            int n = extra_num_arg != NULL ? atoi(extra_num_arg) : 8;
+            rv = snap_stress_mode(&client, argv[1], n);
         } else if (strcmp(mode, "script") == 0) {
             if (argc < 4) {
                 fprintf(stderr, "script mode requires a SQL file path or inline:...\n");
