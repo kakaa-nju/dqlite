@@ -3239,6 +3239,14 @@ static int vfsCheckpoint(sqlite3 *conn, struct vfsMainFile *f)
 	dqlite_assert(ckpt == 0);
 	tracef("[database %p] checkpointed", (void*)f->database);
 
+#ifdef DQLITE_DETSIM
+	/* sqlite3_wal_checkpoint_v2 updated this connection's heap-backed
+	 * WAL-index shadow; push the truncated header to the shared backing
+	 * and all other open connections' shadows as MAP_SHARED would. */
+	rv = vfsPublishShm(f);
+	dqlite_assert(rv == SQLITE_OK);
+#endif
+
 	f->exclMask = 0;
 	rv = vfsShmUnlock(&f->database->shm, 0, SQLITE_SHM_NLOCK, true);
 	dqlite_assert(rv == SQLITE_OK);

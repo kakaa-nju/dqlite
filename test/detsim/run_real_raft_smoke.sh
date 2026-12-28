@@ -107,24 +107,6 @@ wait "$PID1" "$PID2" "$PID3" 2>/dev/null || true
 echo "Test 1 PASSED"
 
 echo "=== Test 2: Real Raft snapshot + log compaction + restart (threshold=3, trailing=1) ==="
-# Note: Phase-1's #ifdef DQLITE_DETSIM shadow-SHM shim in src/vfs.c omits
-# vfsPublishShm(f) after sqlite3_wal_checkpoint_v2(SQLITE_CHECKPOINT_TRUNCATE)
-# in vfsCheckpoint(), which triggers src/vfs.c:1236 on post-checkpoint writes.
-# Because src/vfs.c is left unmodified here, link a temporary host-only real-VFS
-# binary to verify detsim_raft_io snapshot_put/compaction/reload end-to-end.
-NODE_REAL="$WORK/dqlite-detsim-node-raft-realvfs"
-# shellcheck disable=SC2086
-cc -D_GNU_SOURCE -DDQLITE_VERSION_BUILD_TAG='"detsim-raft"' -DRAFT_API= \
-    -I"$ROOT/include" -I"$ROOT/src" -I"$ROOT/src/detsim" $SQLITE_CFLAGS \
-    -O1 -g3 -gdwarf-4 -std=gnu11 -fno-omit-frame-pointer -pthread \
-    -c "$ROOT/src/vfs.c" -o "$WORK/vfs_real.o"
-# shellcheck disable=SC2086
-cc -pthread -static -o "$NODE_REAL" \
-    "$ROOT/build-detsim-raft/src/detsim/detsim_node_raft_main.o" \
-    "$WORK/vfs_real.o" \
-    "$ROOT/build-detsim-raft/libdqlite-detsim-raft.a" \
-    $SQLITE_LIBS $UV_LIBS 2>/dev/null
-
 PORT_BASE2=19200
 Q1="127.0.0.1:$PORT_BASE2"
 Q2="127.0.0.1:$((PORT_BASE2 + 1))"
@@ -133,9 +115,9 @@ PEERS2="1@$Q1,2@$Q2,3@$Q3"
 E1="$WORK/c2-n1"; E2="$WORK/c2-n2"; E3="$WORK/c2-n3"
 mkdir -p "$E1" "$E2" "$E3"
 
-QID1="$(start_node "$NODE_REAL" 1 "$Q1" "$E1" "$PEERS2" "--election-ms 300 --heartbeat-ms 100 --snapshot-threshold 3 --snapshot-trailing 1")"
-QID2="$(start_node "$NODE_REAL" 2 "$Q2" "$E2" "$PEERS2" "--election-ms 300 --heartbeat-ms 100 --snapshot-threshold 3 --snapshot-trailing 1")"
-QID3="$(start_node "$NODE_REAL" 3 "$Q3" "$E3" "$PEERS2" "--election-ms 300 --heartbeat-ms 100 --snapshot-threshold 3 --snapshot-trailing 1")"
+QID1="$(start_node "$NODE" 1 "$Q1" "$E1" "$PEERS2" "--election-ms 300 --heartbeat-ms 100 --snapshot-threshold 3 --snapshot-trailing 1")"
+QID2="$(start_node "$NODE" 2 "$Q2" "$E2" "$PEERS2" "--election-ms 300 --heartbeat-ms 100 --snapshot-threshold 3 --snapshot-trailing 1")"
+QID3="$(start_node "$NODE" 3 "$Q3" "$E3" "$PEERS2" "--election-ms 300 --heartbeat-ms 100 --snapshot-threshold 3 --snapshot-trailing 1")"
 
 sleep 1.0
 
@@ -158,9 +140,9 @@ kill -9 "$QID1" "$QID2" "$QID3" 2>/dev/null || true
 wait "$QID1" "$QID2" "$QID3" 2>/dev/null || true
 sleep 0.3
 
-QID1="$(start_node "$NODE_REAL" 1 "$Q1" "$E1" "$PEERS2" "--election-ms 300 --heartbeat-ms 100 --snapshot-threshold 3 --snapshot-trailing 1")"
-QID2="$(start_node "$NODE_REAL" 2 "$Q2" "$E2" "$PEERS2" "--election-ms 300 --heartbeat-ms 100 --snapshot-threshold 3 --snapshot-trailing 1")"
-QID3="$(start_node "$NODE_REAL" 3 "$Q3" "$E3" "$PEERS2" "--election-ms 300 --heartbeat-ms 100 --snapshot-threshold 3 --snapshot-trailing 1")"
+QID1="$(start_node "$NODE" 1 "$Q1" "$E1" "$PEERS2" "--election-ms 300 --heartbeat-ms 100 --snapshot-threshold 3 --snapshot-trailing 1")"
+QID2="$(start_node "$NODE" 2 "$Q2" "$E2" "$PEERS2" "--election-ms 300 --heartbeat-ms 100 --snapshot-threshold 3 --snapshot-trailing 1")"
+QID3="$(start_node "$NODE" 3 "$Q3" "$E3" "$PEERS2" "--election-ms 300 --heartbeat-ms 100 --snapshot-threshold 3 --snapshot-trailing 1")"
 sleep 1.0
 
 timeout 15 "$CLIENT" "$Q1" snap_stress 12 --peers "$PEERS2"
