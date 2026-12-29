@@ -16,7 +16,7 @@ If `set_term(term)` succeeds (durably persisting `(term, voted_for=0)` on disk) 
 
 1. On disk: `current_term == T`, `voted_for == 0`.
 2. In memory: `r->current_term == T - 1`, `r->voted_for == old_vote_from_term_(T-1)`.
-3. The node steps back to `RAFT_FOLLOWER` and continues serving RPCs using stale term `T - 1` (e.g., replying `term = T - 1` to `RequestVote(term = T - 1)` even though term `T` was already durably persisted!).
+3. On the **single-voter path** (`convertToCandidate()` at `src/raft/convert.c:191-206`), the node steps back to `RAFT_FOLLOWER` and continues serving RPCs using stale term `T - 1` (e.g., replying `term = T - 1` to `RequestVote(term = T - 1)` even though term `T` was already durably persisted!). On the **multi-voter pre-vote path** (`recvRequestVoteResult()` at `src/raft/recv_request_vote_result.c:125-131` → `electionStart()` → `recvCb()` at `src/raft/recv.c:109-112`), `in_pre_vote` is cleared before `electionStart()`, and the returned `RAFT_IOERR` causes `recvCb()` to transition the node to `RAFT_UNAVAILABLE` (`state=0`) with `mem_term = T - 1 < persisted_term = T` and `voted_for = 0`!
 
 ## Root Cause
 
@@ -67,6 +67,37 @@ AFTER:  mem=(term=1, vote=1) disk=(term=2, vote=0)
 REPLY to RequestVote(term=1): reply.term=1 (disk_term=2)
 REPRODUCED=1
 ```
+
+## DetSim End-to-End Witness
+
+Reproduced end-to-end on unmodified upstream `src/raft/` inside `DetSim-phase12` (PR #4 @ `6b6ff19`, monotonic virtual clock fix) via:
+
+```bash
+test/detsim/run_detsim_bug_repro.sh
+```
+
+- **Cluster & binary**: 3× `build-detsim-raft/dqlite-detsim-node-raft` (`--election-ms 30 --heartbeat-ms 10`) + 1× `dqlite-detsim-client durability 4` (`NP=4`, `/tmp/detsim-phase12-bins/np4/tracer`).
+- **Config highlights**:
+  ```json
+  "ChoosePoint": [
+    {"syscall": "clock_gettime", "choose": 3},
+    {"syscall": "write", "choose": 2, "callers": ["detsim_io_set_vote"]},
+    {"syscall": "fsync", "choose": 2, "callers": ["detsim_io_set_vote"]}
+  ],
+  "FaultBudget": -1,
+  "Search": {"por": "ample", "macro_step": true}
+  ```
+- **Search command** (after 12-round deterministic warmup): `pct 800 10 30 --seed 1101 --quiet`
+- **Verbatim witness output**:
+  ```text
+  [CHECK FAILED] persisted_term_desync: p=1 mem_term=1 < persisted_term=2 (state=0 in_pre_vote=0 voted_for=0)
+  User check failed at sys_state cbc71e66d3f78542!
+  PCT_RESULT {"bug_depth":10,"depth":800,"interrupted":false,"runs":30,"seed":1101,"steps":551,"unique_abstract":5,"unique_states":552,"violation":true}
+  ```
+- **Zero-false-positive control** (identical config with `clock_gettime` only, no `write`/`fsync` faults):
+  ```text
+  PCT_RESULT {"bug_depth":10,"depth":800,"interrupted":false,"runs":30,"seed":1101,"steps":24000,"unique_abstract":368,"unique_states":23946,"violation":false}
+  ```
 
 ## Minimal Proposed Fix
 

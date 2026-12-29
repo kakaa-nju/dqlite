@@ -12,6 +12,7 @@
 #include "user_plugin.h"
 #include "utils/expr_eval.hpp"
 
+#include <sys/syscall.h>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -35,8 +36,10 @@ static constexpr uint64_t OFF_RAFT_LAST_APPLIED      = 144ULL;
 static constexpr uint64_t OFF_RAFT_LAST_STORED       = 152ULL;
 static constexpr uint64_t OFF_RAFT_STATE             = 160ULL;
 static constexpr uint64_t OFF_RAFT_LEADER_ID         = 176ULL;
+static constexpr uint64_t OFF_RAFT_IN_PRE_VOTE       = 185ULL;
 static constexpr uint64_t OFF_RAFT_SNAP_PENDING_IDX  = 264ULL;
 static constexpr uint64_t OFF_RAFT_SNAP_PENDING_TERM = 272ULL;
+static constexpr uint64_t OFF_RAFT_SNAP_PUT_DATA     = 320ULL;
 
 static constexpr uint64_t OFF_LOG_ENTRIES            = 0ULL;
 static constexpr uint64_t OFF_LOG_SIZE               = 8ULL;
@@ -58,6 +61,7 @@ static constexpr uint64_t OFF_DB_PENDING_QUEUE       = 56ULL;
 static constexpr uint64_t OFF_DB_QUEUE               = 72ULL;
 
 static constexpr uint16_t RAFT_STATE_UNAVAILABLE     = 0;
+static constexpr uint16_t RAFT_STATE_FOLLOWER        = 1;
 static constexpr uint16_t RAFT_STATE_LEADER          = 3;
 
 struct oracle_shadow {
@@ -98,7 +102,9 @@ struct server_view {
   uint64_t known_leader_id;
   uint64_t snap_pending_idx;
   uint64_t snap_pending_term;
+  uint64_t snap_put_data;
   uint16_t state;
+  uint8_t in_pre_vote;
 };
 
 static bool plausible_ptr(uint64_t p) {
@@ -115,6 +121,7 @@ static int bad(const char *name, const char *detail = nullptr) {
   } else {
     std::printf("[CHECK FAILED] %s\n", name);
   }
+  std::fflush(stdout);
   return 1;
 }
 
@@ -163,7 +170,7 @@ static bool read_server_view(int p, server_view &v) {
   if (!plausible_aligned_ptr(node)) return false;
 
   uint64_t raft = node + OFF_NODE_RAFT;
-  uint8_t rbuf[288];
+  uint8_t rbuf[328];
   if (!safe_read(pid, raft, rbuf, static_cast<int>(sizeof(rbuf)))) return false;
 
   auto u64_at = [&](uint64_t off) {
@@ -177,6 +184,11 @@ static bool read_server_view(int p, server_view &v) {
     return x;
   };
 
+  auto u64_buf = [](const uint8_t *buf, uint64_t off) {
+    uint64_t x = 0;
+    std::memcpy(&x, buf + off, sizeof(x));
+    return x;
+  };
   v.node_addr = node;
   v.raft_addr = raft;
   v.id = u64_at(OFF_RAFT_ID);
@@ -186,18 +198,29 @@ static bool read_server_view(int p, server_view &v) {
   v.last_applied = u64_at(OFF_RAFT_LAST_APPLIED);
   v.last_stored = u64_at(OFF_RAFT_LAST_STORED);
   v.state = u16_at(OFF_RAFT_STATE);
-  v.known_leader_id = u64_at(OFF_RAFT_LEADER_ID);
+  /* Offset 176 is follower_state.current_leader.id inside the state union. */
+  v.known_leader_id = (v.state == 1) ? u64_at(OFF_RAFT_LEADER_ID) : 0;
+  v.in_pre_vote = (v.state == 2) ? rbuf[OFF_RAFT_IN_PRE_VOTE] : 0;
   v.snap_pending_idx = u64_at(OFF_RAFT_SNAP_PENDING_IDX);
   v.snap_pending_term = u64_at(OFF_RAFT_SNAP_PENDING_TERM);
-
-  v.log_entries_ptr = u64_at(OFF_RAFT_LOG + OFF_LOG_ENTRIES);
-  v.log_size = u64_at(OFF_RAFT_LOG + OFF_LOG_SIZE);
-  v.log_front = u64_at(OFF_RAFT_LOG + OFF_LOG_FRONT);
-  v.log_back = u64_at(OFF_RAFT_LOG + OFF_LOG_BACK);
-  v.log_offset = u64_at(OFF_RAFT_LOG + OFF_LOG_OFFSET);
-  v.log_snap_index = u64_at(OFF_RAFT_LOG + OFF_LOG_SNAP_LAST_INDEX);
+  v.snap_put_data = u64_at(OFF_RAFT_SNAP_PUT_DATA);
 
   if (v.state > RAFT_STATE_LEADER) return false;
+
+  /* struct raft.log (offset 64) is a pointer to struct raft_log (72 bytes). */
+  uint64_t log_ptr = u64_at(OFF_RAFT_LOG);
+  if (log_ptr != 0) {
+    if (!plausible_aligned_ptr(log_ptr)) return false;
+    uint8_t lbuf[72];
+    if (!safe_read(pid, log_ptr, lbuf, static_cast<int>(sizeof(lbuf)))) return false;
+    v.log_entries_ptr = u64_buf(lbuf, OFF_LOG_ENTRIES);
+    v.log_size = u64_buf(lbuf, OFF_LOG_SIZE);
+    v.log_front = u64_buf(lbuf, OFF_LOG_FRONT);
+    v.log_back = u64_buf(lbuf, OFF_LOG_BACK);
+    v.log_offset = u64_buf(lbuf, OFF_LOG_OFFSET);
+    v.log_snap_index = u64_buf(lbuf, OFF_LOG_SNAP_LAST_INDEX);
+  }
+
   if (v.log_size > 1000000ULL) return false;
   if (v.log_size > 0 && (v.log_front >= v.log_size || v.log_back >= v.log_size)) return false;
 
@@ -248,6 +271,18 @@ static int check_election_safety(const server_view views[], int ns) {
   return 0;
 }
 
+static bool is_at_event_loop_idle(int p) {
+  if (p < 0 || p >= NP) return false;
+  const tracee_state &ts = ptmc_state.running_state.child[p];
+  int nr = ts.si[0].nr;
+  if (nr == SYS_epoll_pwait || nr == SYS_epoll_wait) return true;
+  if (!ts.threads.empty() && ts.threads[0].pending_syscall.has_value()) {
+    int pnr = ts.threads[0].pending_syscall->nr;
+    if (pnr == SYS_epoll_pwait || pnr == SYS_epoll_wait) return true;
+  }
+  return false;
+}
+
 static int check_index_ordering(const server_view views[], int ns) {
   for (int p = 0; p < ns; p++) {
     const server_view &v = views[p];
@@ -258,16 +293,22 @@ static int check_index_ordering(const server_view views[], int ns) {
     if (v.last_applied > v.commit_index ||
         v.commit_index > v.last_stored ||
         v.last_stored > v.log_last_index) {
-      /* Allow transient state if a snapshot is currently being installed. */
+      /* Allow transient states mid-syscall (e.g. tracef inside logRestore() ->
+       * removeSuffix()) or while a snapshot take or put is in flight. */
+      if (v.snap_pending_term != 0 || v.snap_put_data != 0 ||
+          !is_at_event_loop_idle(p)) {
+        continue;
+      }
       if (v.log_last_index < v.log_snap_index) continue;
-      char msg[192];
+      char msg[256];
       std::snprintf(msg, sizeof(msg),
-                    "p=%d state=%u term=%llu applied=%llu commit=%llu stored=%llu log_last=%llu",
+                    "p=%d state=%u term=%llu applied=%llu commit=%llu stored=%llu log_snap=%llu log_last=%llu",
                     p, (unsigned)v.state,
                     (unsigned long long)v.current_term,
                     (unsigned long long)v.last_applied,
                     (unsigned long long)v.commit_index,
                     (unsigned long long)v.last_stored,
+                    (unsigned long long)v.log_snap_index,
                     (unsigned long long)v.log_last_index);
       return bad("index_ordering", msg);
     }
@@ -348,6 +389,30 @@ static int check_monotonic_and_update_shadow(const server_view views[], int ns) 
   return 0;
 }
 
+static int check_snapshot_wipe_after_failure(const server_view views[], int ns) {
+  for (int p = 0; p < ns; p++) {
+    const server_view &v = views[p];
+    if (!v.ok || v.state == RAFT_STATE_UNAVAILABLE) continue;
+    if (!(v.log_snap_index > 0 && v.last_stored < v.log_snap_index)) continue;
+    if (v.snap_pending_term != 0 || v.snap_put_data != 0 ||
+        !is_at_event_loop_idle(p)) {
+      continue;
+    }
+    char msg[224];
+    std::snprintf(msg, sizeof(msg),
+                  "p=%d state=%u term=%llu commit=%llu applied=%llu stored=%llu log_snap=%llu log_last=%llu",
+                  p, (unsigned)v.state,
+                  (unsigned long long)v.current_term,
+                  (unsigned long long)v.commit_index,
+                  (unsigned long long)v.last_applied,
+                  (unsigned long long)v.last_stored,
+                  (unsigned long long)v.log_snap_index,
+                  (unsigned long long)v.log_last_index);
+    return bad("snapshot_put_log_wipe", msg);
+  }
+  return 0;
+}
+
 static int check_persisted_term_sync(const server_view views[], int ns) {
   static uintptr_t pterm_sym = 0;
   static bool pterm_tried = false;
@@ -355,18 +420,28 @@ static int check_persisted_term_sync(const server_view views[], int ns) {
   if (sym == 0) return 0;
   for (int p = 0; p < ns; p++) {
     const server_view &v = views[p];
-    if (!v.ok || v.state == RAFT_STATE_UNAVAILABLE) continue;
+    if (!v.ok) continue;
+    int pid = ptmc_state.pids[p];
     uint64_t disk_term = 0;
-    if (!safe_read_val(ptmc_state.pids[p], static_cast<uint64_t>(sym), disk_term)) continue;
-    if (v.current_term < disk_term) {
-      char msg[160];
-      std::snprintf(msg, sizeof(msg),
-                    "p=%d mem_term=%llu < persisted_term=%llu (state=%u voted_for=%llu)",
-                    p, (unsigned long long)v.current_term,
-                    (unsigned long long)disk_term, (unsigned)v.state,
-                    (unsigned long long)v.voted_for);
-      return bad("persisted_term_desync", msg);
-    }
+    if (!safe_read_val(pid, static_cast<uint64_t>(sym), disk_term)) continue;
+    if (!(disk_term > 0 && v.current_term > 0 && v.current_term < disk_term)) continue;
+    /* In healthy electionStart(), CANDIDATE transiently has mem_term <
+     * persisted_term only between set_term() and set_vote(), never while back
+     * in epoll_pwait/epoll_wait. On set_vote() failure, convertToCandidate()
+     * steps back to FOLLOWER, while recvRequestVoteResult() -> recvCb()
+     * transitions to RAFT_UNAVAILABLE (0), both with mem_term < persisted_term
+     * still desynced. */
+    bool quiescent = (v.state == RAFT_STATE_FOLLOWER) ||
+                     (v.state == RAFT_STATE_UNAVAILABLE) ||
+                     is_at_event_loop_idle(p);
+    if (!quiescent) continue;
+    char msg[192];
+    std::snprintf(msg, sizeof(msg),
+                  "p=%d mem_term=%llu < persisted_term=%llu (state=%u in_pre_vote=%u voted_for=%llu)",
+                  p, (unsigned long long)v.current_term,
+                  (unsigned long long)disk_term, (unsigned)v.state,
+                  (unsigned)v.in_pre_vote, (unsigned long long)v.voted_for);
+    return bad("persisted_term_desync", msg);
   }
   return 0;
 }
@@ -496,6 +571,7 @@ int check(void) {
   int rc = 0;
   rc |= check_election_safety(views, ns);
   rc |= check_index_ordering(views, ns);
+  rc |= check_snapshot_wipe_after_failure(views, ns);
   rc |= check_committed_log_agreement(views, ns);
   rc |= check_monotonic_and_update_shadow(views, ns);
   rc |= check_persisted_term_sync(views, ns);

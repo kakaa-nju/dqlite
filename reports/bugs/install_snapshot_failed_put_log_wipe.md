@@ -70,6 +70,42 @@ AFTER RETRY InstallSnapshot(10): stored=0 log_snap=10 fsm_restores=0 last_reply_
 REPRODUCED=1
 ```
 
+## DetSim End-to-End Witness
+
+Reproduced end-to-end on unmodified upstream `src/raft/` inside `DetSim-phase12` (PR #4 @ `6b6ff19`, monotonic virtual clock fix) via:
+
+```bash
+test/detsim/run_detsim_bug_repro.sh
+```
+
+- **Cluster & binary**: 3× `build-detsim-raft/dqlite-detsim-node-raft` (`--snapshot-threshold 3 --snapshot-trailing 1`) + 1× `dqlite-detsim-client snap_stress 6` (`NP=4`, `/tmp/detsim-phase12-bins/np4/tracer`).
+- **Config highlights**:
+  ```json
+  "ChoosePoint": [
+    {"syscall": "clock_gettime", "choose": 3},
+    {"syscall": "write", "choose": 3, "callers": ["detsim_io_snapshot_put"]},
+    {"syscall": "fsync", "choose": 2, "callers": ["detsim_io_snapshot_put"]}
+  ],
+  "FaultBudget": -1,
+  "Search": {"por": "ample", "macro_step": true}
+  ```
+- **Scenario**: All 3 nodes bootstrap; Node 2 (`p=2`, `/data/n3`) is paused while Nodes 0 and 1 elect Node 0 as leader, commit `snap_stress 6` (`SNAP_STRESS_OK keys=6`), write `/data/n1/raft_snap`, and compact the leader's log. When Node 2 resumes, Leader 0 sends a real `RAFT_IO_INSTALL_SNAPSHOT(term=2, last_index=9, last_term=2, conf_index=1)` over DetSim TCP.
+- **Verbatim oracle witness output (`-EIO`, `--election-ms 2000 --heartbeat-ms 100`)**:
+  ```text
+  openat(4294967196, "/data/n3/raft_snap.tmp", O_WRONLY|0x80240, 0644) = 14
+  write(14, 0x7fffffff99a0"PNSR\001\000\000\000\009\000\000\000\000\000\000\000\002\000\000\000\000\000\000\000\001\000\000\000\000\000\000\000X\000\000\000( \000\000\000\000\000\000\215\142sa", 48) = -5 (Input/output error)
+  [CHECK FAILED] snapshot_put_log_wipe: p=2 state=1 term=2 commit=1 applied=1 stored=0 log_snap=9 log_last=9
+  [CHECK FAILED] index_ordering: p=2 state=1 term=2 applied=1 commit=1 stored=0 log_snap=9 log_last=9
+  User check failed at sys_state cf33c22381875d1b!
+  ```
+- **Additional live `SIGABRT` crash witness (`-ENOSPC`, `--election-ms 30`/`500`)**:
+  When Node 2 receives `write(15, "PNSR...", 48) = -28 (No space left on device)` and later triggers an election timeout while `r->last_stored` remains wiped to `0`, `src/raft/election.c:91` calls `logTermOf(r->log, r->last_stored)` with `index = 0` and crashes unmodified upstream `dqlite`:
+  ```text
+  write(15, 0x7fffffff85f0"PNSR\001\000\000\000\009\000\000\000\000\000\000\000\002\000\000\000\000\000\000\000\001\000\000\000\000\000\000\000X\000\000\000( \000\000\000\000\000\000\215\142sa", 48) = -28 (No space left on device)
+  write(2, 0x7fffffffc140"dqlite-detsim-node-raft: src/raft/log.c:706: logTermOf: Assertion `index > 0' failed.\010", 86) = 86
+  ```
+- **Zero-false-positive control** (identical cluster without `write`/`fsync` faults): `rc=0`, `SNAP_STRESS_OK keys=6`, `/data/n3/raft_snap.tmp` opened and completed cleanly, **0 violations** (`CHECK FAILED` = 0, `Assertion` = 0).
+
 ## Minimal Proposed Fix
 
 Move `logRestore(r->log, snapshot->index, snapshot->term)` out of `replicationInstallSnapshot()` and call it only **after** `r->io->snapshot_put(...)` succeeds (inside `installSnapshotCb()` right before/alongside `snapshotRestore()`). Track in-flight snapshot installation via `r->snapshot.put.data != NULL` (which `replicationInstallSnapshotBusy(r)` already checks!) instead of mutating `r->log` and `r->last_stored` before I/O completes.

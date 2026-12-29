@@ -2396,6 +2396,9 @@ static int compact_log_after_snapshot(struct detsim_io *impl,
     put_u32(&p, FORMAT_VER);
     put_u64(&p, new_start);
 
+    /* Close log_fd before atomic rename over raft_log so DetSim's virtual
+     * filesystem does not reject replacing an open path. */
+    close_log_fd(impl);
     int rv = atomic_write_file(impl->dir, "raft_log", "raft_log.tmp",
                                lhdr, sizeof(lhdr),
                                tail_bytes, (size_t)copy_len,
@@ -2405,7 +2408,6 @@ static int compact_log_after_snapshot(struct detsim_io *impl,
         return rv;
     }
 
-    close_log_fd(impl);
     rv = log_offsets_ensure(impl, keep_count);
     if (rv != 0) {
         return rv;
