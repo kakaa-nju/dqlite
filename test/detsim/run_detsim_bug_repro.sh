@@ -8,7 +8,7 @@ set -euo pipefail
 #   2. Bug #1 (Critical): replicationInstallSnapshot failed snapshot_put log wipe
 #      + fake-accept retry + election.c:91 -> log.c:706 SIGABRT
 #      (src/raft/replication.c:1485-1502, 1421-1456, 1529-1545; src/raft/log.c:1026-1037)
-# Also runs the healthy InstallSnapshot control (no disk faults) to confirm 0 false positives.
+# Also runs healthy no-fault controls for both Bug #2 and Bug #1 to confirm 0 false positives.
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 DETSIM_DIR="${DETSIM_DIR:-$ROOT/../DetSim-phase12}"
@@ -60,20 +60,27 @@ for name in real_raft_oracle real_raft_choose; do
         "$ROOT/test/detsim/${name}.cpp" -o "$PLUGINS/${name}_np4.so"
 done
 
-run_bug2() {
-    local case_dir="$WORK/bug2_set_vote_desync"
+run_bug2_case() {
+    local name="$1" inject="$2"
+    local case_dir="$WORK/$name"
     mkdir -p "$case_dir"
-    python3 - "$case_dir" "$NODE" "$CLIENT" "$PLUGINS" "$PORT" "$PEERS" <<'PY'
+    python3 - "$case_dir" "$NODE" "$CLIENT" "$PLUGINS" "$PORT" "$PEERS" "$inject" <<'PY'
 import json, sys
 from pathlib import Path
 
-case_dir, node, client, plugins, port, peers = sys.argv[1:]
+case_dir, node, client, plugins, port, peers, inject = sys.argv[1:]
 d = Path(case_dir)
 tracees = [
     [node, str(i), f"127.0.0.{i}:{port}", f"/data/n{i}", peers,
      "--election-ms", "30", "--heartbeat-ms", "10"]
     for i in range(1, 4)
 ] + [[client, f"127.0.0.1:{port}", "durability", "4", "--peers", peers]]
+cps = [{"syscall": "clock_gettime", "choose": 3}]
+if inject == "1":
+    cps += [
+        {"syscall": "write", "choose": 2, "callers": ["detsim_io_set_vote"]},
+        {"syscall": "fsync", "choose": 2, "callers": ["detsim_io_set_vote"]},
+    ]
 cfg = {
     "Loglevel": 1,
     "Nodes": 4,
@@ -84,11 +91,7 @@ cfg = {
     "UserState": f"{plugins}/real_raft_oracle_np4.so",
     "AbstractState": f"{plugins}/real_raft_oracle_np4.so",
     "ChooseFunc": f"{plugins}/real_raft_choose_np4.so",
-    "ChoosePoint": [
-        {"syscall": "clock_gettime", "choose": 3},
-        {"syscall": "write", "choose": 2, "callers": ["detsim_io_set_vote"]},
-        {"syscall": "fsync", "choose": 2, "callers": ["detsim_io_set_vote"]},
-    ],
+    "ChoosePoint": cps,
     "FaultBudget": -1,
     "Search": {"por": "ample", "macro_step": True},
     "RuntimeProfile": {"fixed_layout": True, "startup_syscalls": [10, 10, 10, 10]},
@@ -104,16 +107,33 @@ lines.append("q")
 (d / "batch.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 PY
 
-    echo "=== Running Bug #2 (electionStart set_vote failure term desync) ==="
+    local rc=0
     (cd "$case_dir" && \
         DQLITE_CLIENT_ACKED_ADDR="$ACKED_ADDR" DQLITE_CLIENT_VIOLATION_ADDR="$VIOL_ADDR" \
         timeout 90 "$TRACER" -n -b "$case_dir/batch.txt" -c "$case_dir/config.json" </dev/null) \
-        >"$case_dir/run.log" 2>&1 || true
+        >"$case_dir/run.log" 2>&1 || rc=$?
 
-    grep -a "\[CHECK FAILED\] persisted_term_desync" "$case_dir/run.log"
-    grep -a "User check failed at sys_state" "$case_dir/run.log"
-    grep -a "PCT_RESULT" "$case_dir/run.log"
-    echo "Bug #2 REPRODUCED in DetSim"
+    if [[ "$inject" == "0" ]]; then
+        if [[ "$rc" -ne 0 ]]; then
+            echo "FAIL: Bug #2 no-fault control exited rc=$rc" >&2
+            tail -n 30 "$case_dir/run.log" >&2
+            exit 1
+        fi
+        grep -a "PCT_RESULT" "$case_dir/run.log"
+        grep -aq '"violation":false' "$case_dir/run.log"
+        if grep -aq "CHECK FAILED\|Assertion" "$case_dir/run.log"; then
+            echo "FAIL: Bug #2 no-fault control reported false positive!" >&2
+            grep -a "CHECK FAILED\|Assertion" "$case_dir/run.log" >&2
+            exit 1
+        fi
+        echo "Bug #2 no-fault control PASSED (0 violations)"
+    else
+        grep -a "\[CHECK FAILED\] durable_meta_desync" "$case_dir/run.log"
+        grep -a "User check failed at sys_state" "$case_dir/run.log"
+        grep -a "PCT_RESULT" "$case_dir/run.log"
+        grep -aq '"violation":true' "$case_dir/run.log"
+        echo "Bug #2 REPRODUCED in DetSim"
+    fi
 }
 
 run_bug1_case() {
@@ -220,7 +240,10 @@ PY
     fi
 }
 
-run_bug2
+echo "=== Running Bug #2 no-fault control (durable-memory equivalence) ==="
+run_bug2_case "bug2_control" 0
+echo "=== Running Bug #2 (electionStart set_vote failure durable-memory desync) ==="
+run_bug2_case "bug2_set_vote_desync" 1
 echo "=== Running Bug #1 healthy InstallSnapshot control (no disk faults) ==="
 run_bug1_case "bug1_control" 0 30 10 6 0
 echo "=== Running Bug #1 (replicationInstallSnapshot failed snapshot_put log wipe) ==="

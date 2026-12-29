@@ -413,35 +413,69 @@ static int check_snapshot_wipe_after_failure(const server_view views[], int ns) 
   return 0;
 }
 
-static int check_persisted_term_sync(const server_view views[], int ns) {
-  static uintptr_t pterm_sym = 0;
-  static bool pterm_tried = false;
-  uintptr_t sym = cached_var("detsim_oracle_persisted_term", pterm_sym, pterm_tried);
-  if (sym == 0) return 0;
+static uint32_t read_le32(const uint8_t *b) {
+  return static_cast<uint32_t>(b[0]) |
+         (static_cast<uint32_t>(b[1]) << 8) |
+         (static_cast<uint32_t>(b[2]) << 16) |
+         (static_cast<uint32_t>(b[3]) << 24);
+}
+
+static uint64_t read_le64(const uint8_t *b) {
+  uint64_t v = 0;
+  for (unsigned i = 0; i < 8; i++) {
+    v |= static_cast<uint64_t>(b[i]) << (8u * i);
+  }
+  return v;
+}
+
+static bool read_vfs_raft_meta(int p, uint64_t &disk_term, uint64_t &disk_vote) {
+  static constexpr uint32_t kMetaMagic = 0x524D4554u; /* "RMET" */
+  static constexpr uint32_t kFormatVer = 1u;
+  static constexpr size_t kMetaSize = 28u;
+  const auto &fs = ptmc_state.fs_states[p].filesystem;
+  for (const auto &entry : fs) {
+    const std::string &path = entry.first;
+    if (path.size() < 10 || path.compare(path.size() - 10, 10, "/raft_meta") != 0) {
+      continue;
+    }
+    const auto &content = entry.second.content;
+    if (content.size() < kMetaSize) continue;
+    const uint8_t *b = reinterpret_cast<const uint8_t *>(content.data());
+    if (read_le32(b) != kMetaMagic || read_le32(b + 4) != kFormatVer) continue;
+    disk_term = read_le64(b + 8);
+    disk_vote = read_le64(b + 16);
+    return true;
+  }
+  return false;
+}
+
+static int check_durable_meta_equivalence(const server_view views[], int ns) {
   for (int p = 0; p < ns; p++) {
     const server_view &v = views[p];
-    if (!v.ok) continue;
-    int pid = ptmc_state.pids[p];
-    uint64_t disk_term = 0;
-    if (!safe_read_val(pid, static_cast<uint64_t>(sym), disk_term)) continue;
-    if (!(disk_term > 0 && v.current_term > 0 && v.current_term < disk_term)) continue;
-    /* In healthy electionStart(), CANDIDATE transiently has mem_term <
-     * persisted_term only between set_term() and set_vote(), never while back
-     * in epoll_pwait/epoll_wait. On set_vote() failure, convertToCandidate()
-     * steps back to FOLLOWER, while recvRequestVoteResult() -> recvCb()
-     * transitions to RAFT_UNAVAILABLE (0), both with mem_term < persisted_term
-     * still desynced. */
-    bool quiescent = (v.state == RAFT_STATE_FOLLOWER) ||
-                     (v.state == RAFT_STATE_UNAVAILABLE) ||
+    if (!v.ok || v.current_term == 0) continue;
+    /* Guard on RAFT_STATE_UNAVAILABLE or event-loop idle (epoll_pwait /
+     * epoll_wait) so we never observe the healthy sync_dir() window between
+     * rename("raft_meta.tmp", "raft_meta") and updating r->current_term /
+     * r->voted_for inside persist_meta() callers. */
+    bool quiescent = (v.state == RAFT_STATE_UNAVAILABLE) ||
                      is_at_event_loop_idle(p);
     if (!quiescent) continue;
-    char msg[192];
-    std::snprintf(msg, sizeof(msg),
-                  "p=%d mem_term=%llu < persisted_term=%llu (state=%u in_pre_vote=%u voted_for=%llu)",
-                  p, (unsigned long long)v.current_term,
-                  (unsigned long long)disk_term, (unsigned)v.state,
-                  (unsigned)v.in_pre_vote, (unsigned long long)v.voted_for);
-    return bad("persisted_term_desync", msg);
+    uint64_t disk_term = 0;
+    uint64_t disk_vote = 0;
+    if (!read_vfs_raft_meta(p, disk_term, disk_vote)) continue;
+    if (v.current_term != disk_term || v.voted_for != disk_vote) {
+      char msg[224];
+      std::snprintf(msg, sizeof(msg),
+                    "p=%d mem=(term=%llu,vote=%llu) disk=(term=%llu,vote=%llu) (state=%u in_pre_vote=%u)",
+                    p,
+                    (unsigned long long)v.current_term,
+                    (unsigned long long)v.voted_for,
+                    (unsigned long long)disk_term,
+                    (unsigned long long)disk_vote,
+                    (unsigned)v.state,
+                    (unsigned)v.in_pre_vote);
+      return bad("durable_meta_desync", msg);
+    }
   }
   return 0;
 }
@@ -574,7 +608,7 @@ int check(void) {
   rc |= check_snapshot_wipe_after_failure(views, ns);
   rc |= check_committed_log_agreement(views, ns);
   rc |= check_monotonic_and_update_shadow(views, ns);
-  rc |= check_persisted_term_sync(views, ns);
+  rc |= check_durable_meta_equivalence(views, ns);
   rc |= check_dqlite_witnesses(ns);
   rc |= check_db_registry(views, ns);
   return rc;

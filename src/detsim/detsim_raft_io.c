@@ -55,7 +55,6 @@ volatile long detsim_oracle_raft_term_regression;
 volatile long detsim_oracle_duplicate_apply;
 volatile long detsim_oracle_raft_log_conflict;
 volatile long detsim_oracle_raft_leader_conflict;
-volatile uint64_t detsim_oracle_persisted_term;
 
 void dqlite_fail(const char *assertion,
                  const char *file,
@@ -546,7 +545,6 @@ static int persist_meta(struct detsim_io *impl, raft_term term, raft_id vote)
         impl->meta_term = term;
         impl->meta_vote = vote;
         impl->meta_loaded = true;
-        detsim_oracle_persisted_term = term;
     }
     return rv;
 }

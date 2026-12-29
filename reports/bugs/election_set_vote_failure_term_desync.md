@@ -1,7 +1,7 @@
 # Bug Report: `electionStart` / `convertToCandidate` Leave Memory Term & Vote Desynced From Disk When `set_vote` Fails After `set_term`
 
 - **Status**: Confirmed on unmodified upstream dqlite (`5b3874a`, v1.18.8 + #932; single-voter path introduced in `ab62a0d` / #928)
-- **Severity**: High (durable term regression in RPC replies / memory-vs-disk state divergence under transient disk fault)
+- **Severity**: Low / Hardening (internal memory-vs-disk invariant violation under transient disk fault; upstream callers stop the node on error)
 - **Component**: `src/raft/election.c` (`electionStart`), `src/raft/convert.c` (`convertToCandidate`)
 - **Affected Lines**:
   - `src/raft/election.c:141-159`
@@ -16,7 +16,7 @@ If `set_term(term)` succeeds (durably persisting `(term, voted_for=0)` on disk) 
 
 1. On disk: `current_term == T`, `voted_for == 0`.
 2. In memory: `r->current_term == T - 1`, `r->voted_for == old_vote_from_term_(T-1)`.
-3. On the **single-voter path** (`convertToCandidate()` at `src/raft/convert.c:191-206`), the node steps back to `RAFT_FOLLOWER` and continues serving RPCs using stale term `T - 1` (e.g., replying `term = T - 1` to `RequestVote(term = T - 1)` even though term `T` was already durably persisted!). On the **multi-voter pre-vote path** (`recvRequestVoteResult()` at `src/raft/recv_request_vote_result.c:125-131` → `electionStart()` → `recvCb()` at `src/raft/recv.c:109-112`), `in_pre_vote` is cleared before `electionStart()`, and the returned `RAFT_IOERR` causes `recvCb()` to transition the node to `RAFT_UNAVAILABLE` (`state=0`) with `mem_term = T - 1 < persisted_term = T` and `voted_for = 0`!
+3. On the **single-voter path** (`convertToCandidate()` at `src/raft/convert.c:191-206`), calling `convertToCandidate()` directly leaves the node in `RAFT_FOLLOWER` using stale term `T - 1` (e.g., replying `term = T - 1` to `RequestVote(term = T - 1)` even though term `T` was already durably persisted). In real runtime operation, all callers of `convertToCandidate()` / `electionStart()` stop the node on error (`convertToUnavailable()` on tick / `TimeoutNow` / vote-result paths, or returning an error from `raft_start()`), so this does not produce externally observable stale-term RPC replies in normal operation — the practical impact is internal memory-vs-disk state divergence / hardening. On the **multi-voter pre-vote path** (`recvRequestVoteResult()` at `src/raft/recv_request_vote_result.c:125-131` → `electionStart()` → `recvCb()` at `src/raft/recv.c:109-112`), `in_pre_vote` is cleared before `electionStart()`, and the returned `RAFT_IOERR` causes `recvCb()` to transition the node to `RAFT_UNAVAILABLE` (`state=0`) with `mem=(term=T-1, vote=0)` while `disk=(term=T, vote=0)`!
 
 ## Root Cause
 
@@ -87,11 +87,12 @@ test/detsim/run_detsim_bug_repro.sh
   "FaultBudget": -1,
   "Search": {"por": "ample", "macro_step": true}
   ```
+- **Oracle check** (general, zero target-program instrumentation): `check_durable_meta_equivalence()` in `test/detsim/real_raft_oracle.cpp` decodes `*/raft_meta` directly from DetSim's modeled virtual filesystem (`ptmc_state.fs_states[p].filesystem`) and asserts `mem.current_term == disk.term && mem.voted_for == disk.vote` at quiescent states (`RAFT_UNAVAILABLE` or event-loop idle `epoll_wait`/`epoll_pwait`, avoiding the healthy `sync_dir()` window between `rename()` and memory update).
 - **Search command** (after 12-round deterministic warmup): `pct 800 10 30 --seed 1101 --quiet`
 - **Verbatim witness output**:
   ```text
-  [CHECK FAILED] persisted_term_desync: p=1 mem_term=1 < persisted_term=2 (state=0 in_pre_vote=0 voted_for=0)
-  User check failed at sys_state cbc71e66d3f78542!
+  [CHECK FAILED] durable_meta_desync: p=1 mem=(term=1,vote=0) disk=(term=2,vote=0) (state=0 in_pre_vote=0)
+  User check failed at sys_state 3137359454ee9740!
   PCT_RESULT {"bug_depth":10,"depth":800,"interrupted":false,"runs":30,"seed":1101,"steps":551,"unique_abstract":5,"unique_states":552,"violation":true}
   ```
 - **Zero-false-positive control** (identical config with `clock_gettime` only, no `write`/`fsync` faults):
